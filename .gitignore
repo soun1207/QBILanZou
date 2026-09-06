@@ -1,0 +1,19 @@
+/target/
+**/target/
+node_modules/
+dist/
+*.downloaded
+*.smoke.bin
+*.part
+.updater-keys/
+dist-pkg/
+release/
+Release/
+
+# 本机协作/内部文档，不进仓库
+CLAUDE.md
+docs/技术方案.md
+docs/RELEASE.md
+只读检查报告*
+评估.md
+总结检测报告.md

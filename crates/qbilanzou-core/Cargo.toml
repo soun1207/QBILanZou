@@ -1,0 +1,35 @@
+[package]
+name = "qbilanzou-core"
+version = "0.1.0"
+edition = "2021"
+# sign.rs 用了 `as_chunks_mut`（1.88 稳定）。不声明的话旧工具链会撞到
+# 一句语焉不详的方法未找到错误，而不是"版本太低"。
+rust-version = "1.88"
+license = "MIT"
+description = "蓝奏云优享版 (ilanzou.com) 协议与传输内核（纯 Rust，无 GUI 依赖）"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "sync"] }
+# TLS 用 native-tls（Windows=SChannel）。必须启用 gzip/brotli/deflate：
+# 阿里云 ESA 边缘将"无 Accept-Encoding 头"的请求判定为机器人，
+# 对 /proved/record/file/list 投喂假的空 200（total=0）！（实测 2026-09）
+reqwest = { version = "0.12", default-features = false, features = ["stream", "multipart", "json", "native-tls", "gzip", "brotli", "deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aes = "0.8"
+md-5 = "0.10"
+hex = "0.4"
+percent-encoding = "2"
+base64 = "0.22"
+thiserror = "2"
+futures-util = "0.3"
+# 分片重试要复用同一份分片数据，Bytes::clone 是引用计数而非 8MB 拷贝
+bytes = "1"
+chrono = "0.4"
+# 仅用于内核侧的异常告警（翻页兜底等）；订阅器由 src-tauri 安装，
+# 无订阅时 tracing 宏是空操作，不影响"无 GUI 依赖"的定位。
+tracing = "0.1"
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"
