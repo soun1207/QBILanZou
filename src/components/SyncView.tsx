@@ -133,11 +133,12 @@ export default function SyncView() {
       dataIndex: "localPath",
       ellipsis: true,
     },
-    { title: "云端位置", dataIndex: "remotePath", ellipsis: true, width: 200 },
+    { title: "云端位置", dataIndex: "remotePath", ellipsis: true, width: 160 },
     {
       title: "状态",
       key: "st",
-      width: 220,
+      width: 150,
+      align: "center",
       render: (_: unknown, s: SyncFolderStatus) => (
         <Space size={4} wrap>
           {s.scanning && <Tag color="processing">进行中…</Tag>}
@@ -157,7 +158,8 @@ export default function SyncView() {
         </Tooltip>
       ),
       dataIndex: "deleteRemote",
-      width: 110,
+      width: 85,
+      align: "center",
       render: (v: boolean, s: SyncFolderStatus) => (
         <Switch
           size="small"
@@ -167,34 +169,40 @@ export default function SyncView() {
       ),
     },
     {
-      title: "",
+      title: "操作",
       key: "act",
       width: 110,
+      align: "center",
       render: (_: unknown, s: SyncFolderStatus) => (
-        <Space size={0}>
-          <Button
-            type="text"
-            size="small"
-            icon={<CloudUploadOutlined />}
-            title="重新同步：补齐该目录云端缺失文件"
-            onClick={() => doRepairRow(s)}
-          />
-          <Button
-            type="text"
-            size="small"
-            danger
-            icon={<DeleteOutlined />}
-            onClick={() => doRemove(s)}
-          />
+        <Space size={8}>
+          <Tooltip title="重新同步：补齐该目录云端缺失文件">
+            <Button
+              type="text"
+              size="small"
+              icon={<CloudUploadOutlined />}
+              aria-label="重新同步"
+              onClick={() => doRepairRow(s)}
+            />
+          </Tooltip>
+          <Tooltip title="移除同步目录">
+            <Button
+              type="text"
+              size="small"
+              danger
+              icon={<DeleteOutlined />}
+              aria-label="移除同步目录"
+              onClick={() => doRemove(s)}
+            />
+          </Tooltip>
         </Space>
       ),
     },
   ];
 
   return (
-    <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, height: "100%", overflow: "hidden" }}>
+    <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, height: "100%", overflow: "hidden", minHeight: 0 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <Typography.Text strong>智能同步（本地 → 云端单向）</Typography.Text>
+        <Typography.Text strong>自动同步（本地 → 云端单向）</Typography.Text>
         <Space style={{ marginRight: 8 }}>
           <Button icon={<SyncOutlined />} onClick={doAudit} loading={auditing}>
             云端对账
@@ -208,7 +216,7 @@ export default function SyncView() {
         </Space>
       </div>
 
-      <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+      <div className="table-scroll" style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         <Table
           rowKey="id"
           size="middle"

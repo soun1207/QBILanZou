@@ -35,6 +35,9 @@ pub enum TaskKind {
 pub enum TaskState {
     Queued,
     Running,
+    /// 用户手动暂停。**下载是真续传**（保留 `.part`，继续时发 `Range` 接着传）；
+    /// **上传是从头传**（分片状态不跨调用保留），所以上传不给暂停按钮。
+    Paused,
     Done,
     Error,
     Cancelled,
@@ -60,12 +63,20 @@ pub struct Task {
     /// 关联同步目录 id（仅同步任务有）
     #[serde(rename = "syncId")]
     pub sync_id: Option<i64>,
+    /// 暂停时保留下来的 `.part` 路径（仅下载任务）。继续时据此续传；
+    /// 落库是必须的——不然重启后"已暂停"的下载找不回自己那半截文件。
+    #[serde(skip)]
+    pub part_path: Option<String>,
     /// 任务归属账号（登录名）。None=旧库遗留行，首次登录时被采纳。
     /// 有了它，切号后队列里 A 的任务不会用 B 的会话执行。
     #[serde(skip)]
     pub owner: Option<String>,
     #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
+    /// 与 cancel 配套：置位表示"这次停下来是暂停"，核心库据此保留 `.part`。
+    /// 必须和 cancel 分开——core 只认一个取消标志，靠它区分暂停与取消。
+    #[serde(skip)]
+    pub keep_part: Arc<AtomicBool>,
     #[serde(skip)]
     last_emit: Arc<Mutex<Instant>>,
     #[serde(skip)]
@@ -90,8 +101,10 @@ impl Task {
             speed_bps: 0,
             created_at: chrono::Local::now().format("%H:%M:%S").to_string(),
             sync_id: None,
+            part_path: None,
             owner: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            keep_part: Arc::new(AtomicBool::new(false)),
             last_emit: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1))),
             last_bytes: 0,
             last_tick: Instant::now() - Duration::from_secs(1),
@@ -190,8 +203,13 @@ fn mark_cancelled(shared: &Shared, db: &Db, id: u64) -> Option<Task> {
     let in_chan = lock(&shared.in_channel).contains(&id);
     let mut ts = lock(&shared.tasks);
     let t = ts.iter_mut().find(|t| t.id == id)?;
+    // 取消 ≠ 暂停：把 keep_part 撤下来，在途的 worker 收尾时才会删掉 .part。
+    // 顺序要紧（先撤保留、再置取消），否则 worker 可能看到"取消但保留"。
+    t.keep_part.store(false, Ordering::Relaxed);
     t.cancel.store(true, Ordering::Relaxed);
-    if t.state != TaskState::Queued {
+    // Paused 也要在这里落终态：它的 Job 早被 worker 消费掉了，没有任何人会
+    // 再走 finish，漏掉的话点"取消"后任务永远停在"已暂停"。
+    if !matches!(t.state, TaskState::Queued | TaskState::Paused) {
         return None;
     }
     t.state = TaskState::Cancelled;
@@ -200,6 +218,58 @@ fn mark_cancelled(shared: &Shared, db: &Db, id: u64) -> Option<Task> {
         return Some(t.clone());
     }
     None
+}
+
+/// 摘出任务残留的 `.part` 路径并从任务上抹掉。取消/移除已暂停的下载时，
+/// 那半截文件不会再有人认领（worker 早就退出了），调用方负责删。
+fn take_stale_part(shared: &Shared, id: u64) -> Option<String> {
+    let mut ts = lock(&shared.tasks);
+    let t = ts.iter_mut().find(|t| t.id == id)?;
+    if t.state == TaskState::Paused {
+        return t.part_path.take();
+    }
+    None
+}
+
+/// 暂停：置取消标志让在途传输停下。**下载保留已传字节**（keep_part 让核心库
+/// 留下 `.part`，继续时发 Range 续传）；上传做不到续传（分片状态不跨调用保留），
+/// 所以上传任务的进度归零、继续即从头传。
+/// 返回 false 表示该任务不处于可暂停状态（已完成/失败/已取消）。
+fn mark_paused(shared: &Shared, db: &Db, id: u64) -> bool {
+    let mut ts = lock(&shared.tasks);
+    let Some(t) = ts.iter_mut().find(|t| t.id == id) else {
+        return false;
+    };
+    if !matches!(t.state, TaskState::Queued | TaskState::Running) {
+        return false;
+    }
+    // 先置 keep_part 再置 cancel：反过来的话，worker 可能在两次 store 之间
+    // 看到"已取消但不保留"，把刚要续传的 .part 删掉。
+    if t.kind == TaskKind::Down {
+        t.keep_part.store(true, Ordering::Relaxed);
+    } else {
+        t.transferred = 0;
+    }
+    t.cancel.store(true, Ordering::Relaxed);
+    t.state = TaskState::Paused;
+    t.speed_bps = 0;
+    let _ = db.transfer_upsert(t);
+    true
+}
+
+/// worker 收尾时的终态修正：任务是被"暂停"停下的，就不该记成"已取消"。
+///
+/// 暂停靠的是同一个 cancel 标志（核心库只认这一个），run_job 收到
+/// `Error::Cancelled` 后本来会落 Cancelled，把用户刚点出来的"已暂停"覆盖掉。
+fn settle_state(shared: &Shared, id: u64, proposed: TaskState) -> TaskState {
+    if proposed != TaskState::Cancelled {
+        return proposed;
+    }
+    let ts = lock(&shared.tasks);
+    match ts.iter().find(|t| t.id == id) {
+        Some(t) if t.state == TaskState::Paused => TaskState::Paused,
+        _ => proposed,
+    }
 }
 
 /// 已有未完成任务在写同一个目标路径 → 复用它的 id。
@@ -211,7 +281,7 @@ fn reuse_download(tasks: &[Task], dest_path: &str) -> Option<u64> {
         .find(|t| {
             t.kind == TaskKind::Down
                 && t.local_path == dest_path
-                && matches!(t.state, TaskState::Queued | TaskState::Running)
+                && matches!(t.state, TaskState::Queued | TaskState::Running | TaskState::Paused)
         })
         .map(|t| t.id)
 }
@@ -436,7 +506,10 @@ impl Engine {
             let mut ids = Vec::new();
             for t in ts.iter_mut() {
                 if t.sync_id == Some(sync_id)
-                    && matches!(t.state, TaskState::Queued | TaskState::Running)
+                    && matches!(
+                        t.state,
+                        TaskState::Queued | TaskState::Running | TaskState::Paused
+                    )
                 {
                     t.cancel.store(true, Ordering::Relaxed);
                     ids.push(t.id);
@@ -517,6 +590,10 @@ impl Engine {
         // channel 外的排队同步任务不会再有 finish，这里补发 ok=false 的
         // task-done（与 remove 同理），否则账本行永远卡在 pending（M1）。
         let sync_task = mark_cancelled(&self.shared, &self.db, id);
+        // 暂停中的下载没有在途 worker 帮它收尾，残留的 .part 只能这里删
+        if let Some(p) = take_stale_part(&self.shared, id) {
+            let _ = std::fs::remove_file(&p);
+        }
         if let Some(t) = sync_task {
             let _ = self.app.emit(
                 "sync://task-done",
@@ -529,29 +606,75 @@ impl Engine {
         self.emit();
     }
 
+    /// 暂停一个排队中/传输中的任务。下载保留已传字节（续传），上传从头传。
+    pub fn pause(&self, id: u64) -> bool {
+        let ok = mark_paused(&self.shared, &self.db, id);
+        if ok {
+            self.emit();
+        }
+        ok
+    }
+
+    /// 继续一个已暂停的下载：保留 `.part` 重新入队，由核心库发 Range 续传。
+    pub fn resume(&self, id: u64) -> bool {
+        self.requeue(id, true)
+    }
+
+    /// 重试：从头再来，丢掉上次残留的 `.part`。
     pub fn retry(&self, id: u64) -> bool {
+        self.requeue(id, false)
+    }
+
+    /// 重新入队。`keep_progress=true` 是"继续"（保留 `.part` 续传），
+    /// false 是"重试"（删掉 `.part` 从头传）——两者只差这一点，
+    /// 但把它们合成一个函数才能保证复位的其余部分不会走岔。
+    fn requeue(&self, id: u64, keep_progress: bool) -> bool {
         let owner = self.owner();
-        let task = {
+        let (task, stale_part) = {
             let mut ts = lock(&self.shared.tasks);
             match ts.iter_mut().find(|t| t.id == id) {
-                Some(t) if matches!(t.state, TaskState::Error | TaskState::Cancelled) => {
+                Some(t)
+                    if matches!(
+                        t.state,
+                        TaskState::Error | TaskState::Cancelled | TaskState::Paused
+                    ) =>
+                {
+                    let mut stale = None;
                     t.state = TaskState::Queued;
                     t.error = None;
-                    t.transferred = 0;
+                    if keep_progress {
+                        // 进度以 .part 的实际长度为准：进度回调是节流的，
+                        // 内存里记的字节数可能比落盘少，显示成"倒退"很怪。
+                        t.transferred = t
+                            .part_path
+                            .as_deref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                    } else {
+                        stale = t.part_path.take();
+                        t.transferred = 0;
+                    }
                     t.speed_bps = 0;
-                    t.last_bytes = 0;
+                    t.last_bytes = t.transferred;
                     t.last_tick = Instant::now() - Duration::from_secs(1);
+                    // 换一对新标志：旧的还带着上次的置位，复用会让新任务一启动就自尽
                     t.cancel = Arc::new(AtomicBool::new(false));
+                    t.keep_part = Arc::new(AtomicBool::new(false));
                     // 用户在当前账号下点了重试 → 归属跟到当前账号
                     if owner.is_some() {
                         t.owner = owner.clone();
                     }
                     let _ = self.db.transfer_upsert(t);
-                    Some(t.clone())
+                    (Some(t.clone()), stale)
                 }
-                _ => None,
+                _ => (None, None),
             }
         };
+        // 锁外删：文件系统调用不该拖着 tasks 锁
+        if let Some(p) = stale_part {
+            let _ = std::fs::remove_file(&p);
+        }
         match task {
             Some(t) => {
                 self.dispatch(t);
@@ -566,8 +689,13 @@ impl Engine {
     /// 同步任务被移除后 run_job 的 finish 找不到行、不会再发完成事件，
     /// 这里补发 ok=false，让同步引擎把账本标为 error 而不是永久卡 pending。
     pub fn remove(&self, id: u64) {
+        // 摘除前先取 .part：detach 之后任务已不在列表里，路径就找不回来了
+        let stale_part = take_stale_part(&self.shared, id);
         let sync_task = detach(&self.shared, id);
         let _ = self.db.transfer_delete(id);
+        if let Some(p) = stale_part {
+            let _ = std::fs::remove_file(&p);
+        }
         if let Some(t) = sync_task {
             let _ = self.app.emit(
                 "sync://task-done",
@@ -580,11 +708,16 @@ impl Engine {
         self.emit();
     }
 
-    /// 清理已完成/已取消/失败的任务记录。
+    /// 清理已完成/已取消/失败的任务记录。已暂停的不清（用户还打算继续）。
     pub fn clear_finished(&self) {
         {
             let mut ts = lock(&self.shared.tasks);
-            ts.retain(|t| matches!(t.state, TaskState::Queued | TaskState::Running));
+            ts.retain(|t| {
+                matches!(
+                    t.state,
+                    TaskState::Queued | TaskState::Running | TaskState::Paused
+                )
+            });
         }
         let _ = self
             .db
@@ -709,7 +842,9 @@ async fn run_job(app: &AppHandle, shared: &Arc<Shared>, db: &Db, job: Job) {
             // 取消排队中的任务时 cancel() 已经落过 Cancelled，但已发出的 Job 摘不出
             // channel，worker 取到后仍会走到这里。仍然要走 finish：同步任务靠它发
             // ok=false 的 task-done，少了账本会永远卡 pending。重复写库由 finish 内部去重。
-            finish(app, shared, db, task.id, TaskState::Cancelled, None, None);
+            // 暂停共用 cancel 标志，settle_state 保证不把"已暂停"覆盖成"已取消"。
+            let state = settle_state(shared, task.id, TaskState::Cancelled);
+            finish(app, shared, db, task.id, state, None, None);
             return;
         }
         BeginJob::Deferred(owner) => {
@@ -785,8 +920,41 @@ async fn run_job(app: &AppHandle, shared: &Arc<Shared>, db: &Db, job: Job) {
                 return;
             };
             let dest = Path::new(&task.local_path);
+            // 上次暂停留下的 .part（存在才用）：续传的起点由核心库按该文件的
+            // 实际长度算，这里只负责把路径递过去。
+            let part = task
+                .part_path
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.exists());
+            // 新建的 .part 要立刻记到任务上并落库：暂停可能发生在几秒后，
+            // 也可能是进程被强杀——路径没存下来，那半截文件就成了孤儿。
+            let shared_np = shared.clone();
+            let db_np = db.clone();
+            let id_np = task.id;
+            let on_part = move |p: &Path| {
+                let s = p.to_string_lossy().to_string();
+                let mut ts = lock(&shared_np.tasks);
+                if let Some(t) = ts.iter_mut().find(|t| t.id == id_np) {
+                    if t.part_path.as_deref() != Some(s.as_str()) {
+                        t.part_path = Some(s);
+                        let _ = db_np.transfer_upsert(t);
+                    }
+                }
+            };
             client
-                .download_file(fid, dest, prog_ref, Some(&task.cancel))
+                .download_with(
+                    fid,
+                    dest,
+                    qbilanzou_core::download::DownloadOpts {
+                        part: part.as_deref(),
+                        on_part: Some(&on_part),
+                        progress: prog_ref,
+                        cancel: Some(&task.cancel),
+                        keep_part: Some(&task.keep_part),
+                        max_bytes: None,
+                    },
+                )
                 .await
                 .map(|n| (None, n))
         }
@@ -799,12 +967,15 @@ async fn run_job(app: &AppHandle, shared: &Arc<Shared>, db: &Db, job: Job) {
         Err(e) => {
             let msg = e.to_string();
             let state = if task.cancel.load(Ordering::Relaxed) || msg.contains("已取消") {
-                TaskState::Cancelled
+                // 暂停与取消共用同一个 cancel 标志（核心库只认这一个），
+                // settle_state 负责把"用户点的是暂停"这一情况还原回 Paused。
+                settle_state(shared, task.id, TaskState::Cancelled)
             } else {
                 tracing::warn!("传输失败({}): {} — {msg}", task.name, if matches!(task.kind, TaskKind::Up) { "上传" } else { "下载" });
                 TaskState::Error
             };
-            finish(app, shared, db, task.id, state, Some(msg), None);
+            let err = if state == TaskState::Paused { None } else { Some(msg) };
+            finish(app, shared, db, task.id, state, err, None);
         }
     }
 }
@@ -1069,5 +1240,106 @@ mod tests {
         assert!(detach(&shared, 2).is_none(), "普通任务不需要补发 task-done");
         assert!(lock(&shared.tasks).is_empty());
         assert!(detach(&shared, 99).is_none(), "移除不存在的任务不应 panic");
+    }
+
+    /// 暂停：置取消标志停下在途传输、状态落 Paused。
+    /// **下载保留已传字节**（keep_part 让核心库留下 .part，继续时发 Range 续传）；
+    /// **上传归零**（分片状态不跨调用保留，继续即从头传，留着旧进度是骗人）。
+    /// 终态任务不可暂停。
+    #[test]
+    fn pause_keeps_download_progress_but_resets_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let shared = Shared::new();
+        push(&shared, 1, TaskKind::Down, "a", Some("A"), TaskState::Running);
+        lock(&shared.tasks)[0].transferred = 4096;
+        push(&shared, 2, TaskKind::Up, "b", Some("A"), TaskState::Running);
+        lock(&shared.tasks)[1].transferred = 4096;
+        push(&shared, 3, TaskKind::Up, "c", Some("A"), TaskState::Done);
+
+        assert!(mark_paused(&shared, &db, 1), "传输中的任务可暂停");
+        assert_eq!(state_of(&shared, 1), TaskState::Paused);
+        assert!(cancelled(&shared, 1), "暂停要置取消标志才能让在途传输停下");
+        assert_eq!(
+            lock(&shared.tasks)[0].transferred,
+            4096,
+            "下载能续传，已传字节要留着"
+        );
+        assert!(
+            lock(&shared.tasks)[0].keep_part.load(Ordering::Relaxed),
+            "下载暂停必须置 keep_part，否则核心库会把 .part 删掉"
+        );
+
+        assert!(mark_paused(&shared, &db, 2), "上传也可暂停");
+        assert_eq!(state_of(&shared, 2), TaskState::Paused);
+        assert_eq!(lock(&shared.tasks)[1].transferred, 0, "上传继续是从头传，进度归零");
+        assert!(
+            !lock(&shared.tasks)[1].keep_part.load(Ordering::Relaxed),
+            "上传没有 .part 可留"
+        );
+
+        assert!(!mark_paused(&shared, &db, 3), "已完成的不可暂停");
+        assert_eq!(state_of(&shared, 3), TaskState::Done);
+        assert!(!mark_paused(&shared, &db, 99), "不存在的任务不应 panic");
+    }
+
+    /// 取消一个暂停中的下载，必须把 keep_part 撤下来并交出 .part 路径：
+    /// 那半截文件没有在途 worker 会收尾，不删就永远留在用户的下载目录里。
+    #[test]
+    fn cancel_of_paused_download_surrenders_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let shared = Shared::new();
+        push(&shared, 1, TaskKind::Down, "a", Some("A"), TaskState::Paused);
+        {
+            let mut ts = lock(&shared.tasks);
+            ts[0].part_path = Some("C:/tmp/a.0.part".into());
+            ts[0].keep_part.store(true, Ordering::Relaxed);
+        }
+
+        mark_cancelled(&shared, &db, 1);
+        assert!(
+            !lock(&shared.tasks)[0].keep_part.load(Ordering::Relaxed),
+            "取消 ≠ 暂停，keep_part 要撤掉"
+        );
+        assert_eq!(take_stale_part(&shared, 1).as_deref(), None, "已落终态，不再算暂停");
+
+        // 仍处于 Paused 的任务才交出 .part 给调用方删
+        push(&shared, 2, TaskKind::Down, "b", Some("A"), TaskState::Paused);
+        lock(&shared.tasks)[1].part_path = Some("C:/tmp/b.0.part".into());
+        assert_eq!(
+            take_stale_part(&shared, 2).as_deref(),
+            Some("C:/tmp/b.0.part")
+        );
+        assert!(take_stale_part(&shared, 2).is_none(), "取过一次就摘掉了，不会重复删");
+    }
+
+    /// 暂停与取消共用同一个 cancel 标志，run_job 收尾时必须靠 settle_state
+    /// 把"用户点的是暂停"还原回 Paused，否则刚点的暂停会被覆盖成"已取消"。
+    #[test]
+    fn settle_state_keeps_paused_over_cancelled() {
+        let shared = Shared::new();
+        push(&shared, 1, TaskKind::Down, "a", Some("A"), TaskState::Paused);
+        push(&shared, 2, TaskKind::Down, "b", Some("A"), TaskState::Running);
+
+        assert_eq!(settle_state(&shared, 1, TaskState::Cancelled), TaskState::Paused);
+        assert_eq!(settle_state(&shared, 2, TaskState::Cancelled), TaskState::Cancelled);
+        assert_eq!(settle_state(&shared, 1, TaskState::Error), TaskState::Error, "只修正取消这一种");
+        assert_eq!(settle_state(&shared, 99, TaskState::Cancelled), TaskState::Cancelled);
+    }
+
+    /// 取消一个已暂停的任务必须落 Cancelled：它的 Job 早被 worker 消费掉了，
+    /// 没有任何人会再走 finish，漏掉的话任务永远停在"已暂停"。
+    #[test]
+    fn cancel_paused_task_reaches_terminal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let shared = Shared::new();
+        push(&shared, 1, TaskKind::Up, "a", Some("A"), TaskState::Paused);
+        lock(&shared.tasks)[0].sync_id = Some(7);
+
+        let got = mark_cancelled(&shared, &db, 1).expect("暂停中的同步任务要补发 task-done");
+        assert_eq!(got.sync_id, Some(7));
+        assert_eq!(state_of(&shared, 1), TaskState::Cancelled);
     }
 }

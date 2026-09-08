@@ -36,8 +36,40 @@ export interface FileNode {
  */
 export const nodeKey = (n: FileNode): string => `${n.isFolder ? "d" : "f"}:${n.id}`;
 
+/** 我的分享的一行 */
+export interface ShareNode {
+  shareId: number;
+  url: string;
+  /** 提取码，空串 = 无 */
+  code: string;
+  /** 有效期（天）：1/7/30，0=永久 */
+  term: number;
+  fileIds: number[];
+  folderIds: number[];
+  /** 分享内容的显示名（多个文件时是"A 等 N 项"） */
+  name: string;
+  size: number;
+  downloads: number;
+  createdAt: string | null;
+  /** 永久分享为 null */
+  expiresAt: string | null;
+  /** 已过期（后端按创建时间 + 有效期本地推算，服务端没有可信的失效标记） */
+  expired: boolean;
+}
+
+/** open = 最近打开，transfer = 最近转存 */
+export type RecordKind = "open" | "transfer";
+
+export interface RecordNode {
+  fileId: number;
+  name: string;
+  size: number;
+  time: string | null;
+}
+
 export type TaskKind = "up" | "down";
-export type TaskState = "queued" | "running" | "done" | "error" | "cancelled";
+/** paused = 用户手动暂停。下载点"继续"是断点续传；上传不给暂停（同官方，只能取消） */
+export type TaskState = "queued" | "running" | "paused" | "done" | "error" | "cancelled";
 
 export interface Task {
   id: number;
@@ -73,10 +105,14 @@ export const api = {
     invoke<void>("delete_entries", { fileIds, folderIds }),
   transferAddUploads: (paths: string[], folderId: number) =>
     invoke<number[]>("transfer_add_uploads", { paths, folderId }),
+  transferAddDrop: (paths: string[], folderId: number) =>
+    invoke<DropUploadResult>("transfer_add_drop", { paths, folderId }),
   transferAddDownload: (fileId: number, name: string, destPath: string, size: number) =>
     invoke<number>("transfer_add_download", { fileId, name, destPath, size }),
   transferCancel: (id: number) => invoke<void>("transfer_cancel", { id }),
   transferRetry: (id: number) => invoke<void>("transfer_retry", { id }),
+  transferPause: (id: number) => invoke<void>("transfer_pause", { id }),
+  transferResume: (id: number) => invoke<void>("transfer_resume", { id }),
   transferSnapshot: () => invoke<Task[]>("transfer_snapshot"),
   transferRemove: (id: number) => invoke<void>("transfer_remove", { id }),
   transferClearFinished: () => invoke<void>("transfer_clear_finished"),
@@ -92,6 +128,21 @@ export const api = {
     invoke<FileNode[]>("search_all", { keyword, folderId }),
   shareCreate: (fileId: number, code: string, termDays: number) =>
     invoke<string>("share_create", { fileId, code, termDays }),
+  shareCreateFolder: (folderId: number, code: string, termDays: number) =>
+    invoke<string>("share_create_folder", { folderId, code, termDays }),
+  // M4：我的分享 / 操作记录
+  shareList: () => invoke<ShareNode[]>("share_list"),
+  shareEdit: (
+    shareId: number,
+    fileIds: number[],
+    folderIds: number[],
+    code: string,
+    termDays: number,
+  ) => invoke<string>("share_edit", { shareId, fileIds, folderIds, code, termDays }),
+  shareCancel: (shareIds: number[]) => invoke<void>("share_cancel", { shareIds }),
+  /** 返回清掉的条数 */
+  shareClearExpired: () => invoke<number>("share_clear_expired"),
+  recordList: (kind: RecordKind) => invoke<RecordNode[]>("record_list", { kind }),
   autostartSet: (enabled: boolean) => invoke<void>("autostart_set", { enabled }),
   autostartStatus: () => invoke<boolean>("autostart_status"),
   syncAddFolder: (localPath: string, remoteFolderId: number, remotePath: string, deleteRemote: boolean) =>
@@ -104,8 +155,6 @@ export const api = {
   syncRepairFolder: (id: number) => invoke<void>("sync_repair_folder", { id }),
   syncStatuses: () => invoke<SyncFolderStatus[]>("sync_statuses"),
   syncRescan: () => invoke<void>("sync_rescan"),
-  previewFile: (fileId: number, name: string, size: number) =>
-    invoke<PreviewData>("preview_file", { fileId, name, size }),
   // M3
   accountsList: () => invoke<AccountRow[]>("accounts_list"),
   authRememberedUsers: () => invoke<string[]>("auth_remembered_users"),
@@ -126,6 +175,16 @@ export interface UpdateInfo {
   notes: string | null;
 }
 
+/** 拖拽上传入队结果（文件夹已递归展开） */
+export interface DropUploadResult {
+  /** 入队的文件数 */
+  files: number;
+  /** 展开的顶层文件夹数 */
+  folders: number;
+  /** 不可读被跳过的项数 */
+  skipped: number;
+}
+
 export interface SyncFolderStatus {
   id: number;
   localPath: string;
@@ -140,11 +199,4 @@ export interface SyncFolderStatus {
   scanning: boolean;
   cloudCount: number | null;
   missingCloud: number | null;
-}
-
-export interface PreviewData {
-  kind: "image" | "text" | "none";
-  dataUrl: string | null;
-  content: string | null;
-  truncated: boolean;
 }

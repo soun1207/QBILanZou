@@ -10,7 +10,7 @@ import {
   Table,
   Typography,
 } from "antd";
-import { DeleteOutlined, RedoOutlined, ReloadOutlined, UndoOutlined } from "@ant-design/icons";
+import { CloseOutlined, DeleteOutlined, RedoOutlined, ReloadOutlined, UndoOutlined } from "@ant-design/icons";
 import { api, FileNode, nodeKey } from "../api";
 import { useStore } from "../store";
 import { fmtSize } from "../format";
@@ -21,6 +21,7 @@ export default function RecycleView() {
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<React.Key[]>([]);
   const bumpTree = useStore((s) => s.bumpTree);
+  const refreshAccount = useStore((s) => s.refreshAccount);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -31,7 +32,10 @@ export default function RecycleView() {
     } finally {
       setLoading(false);
     }
-  }, []);
+    // 顺带刷容量（彻底删除/清空会腾出空间，右上角数字要跟上）；
+    // 与列表无关，失败不影响上面的结果
+    await refreshAccount().catch(() => {});
+  }, [refreshAccount]);
 
   useEffect(() => {
     // 挂载即拉回收站列表：这正是"与外部系统同步"，setLoading 只是它的加载态。
@@ -101,32 +105,43 @@ export default function RecycleView() {
   const columns = [
     {
       key: "name",
-      title: "名称",
+      title: "文件名",
       dataIndex: "name",
       render: (_: unknown, r: FileNode) => <span>{r.name}</span>,
     },
-    { key: "size", title: "大小", width: 110, render: (_: unknown, r: FileNode) => (r.isFolder ? "-" : fmtSize(r.size)) },
-    { key: "updatedAt", title: "删除时间", dataIndex: "updatedAt", width: 200, render: (v: string | null) => v ?? "-" },
+    { key: "size", title: "大小", width: 85, align: "center", render: (_: unknown, r: FileNode) => (r.isFolder ? "-" : fmtSize(r.size)) },
+    { key: "updatedAt", title: "删除时间", dataIndex: "updatedAt", width: 165, align: "center", render: (v: string | null) => v ?? "-" },
   ];
 
   return (
-    <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, height: "100%", overflow: "hidden" }}>
+    <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, height: "100%", overflow: "hidden", minHeight: 0 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <Typography.Text strong>回收站（删除的文件保留在这里，可恢复或彻底清除）</Typography.Text>
       </div>
-      <Space wrap>
-        <Button icon={<UndoOutlined />} disabled={!selNodes.length} onClick={doRestore}>
-          恢复 {selNodes.length || ""}
-        </Button>
-        <Button danger icon={<DeleteOutlined />} disabled={!selNodes.length} onClick={() => doPurge(selNodes)}>
-          彻底删除 {selNodes.length || ""}
-        </Button>
-        <Button danger icon={<RedoOutlined />} onClick={doClear}>
-          清空回收站
-        </Button>
-        <Button icon={<ReloadOutlined />} onClick={load} />
-      </Space>
-      <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+      {selNodes.length > 0 ? (
+        <Space wrap>
+          <Typography.Text strong>已选 {selNodes.length} 项</Typography.Text>
+          <Button icon={<UndoOutlined />} onClick={doRestore}>
+            恢复
+          </Button>
+          <Button danger icon={<DeleteOutlined />} onClick={() => doPurge(selNodes)}>
+            彻底删除
+          </Button>
+          <Button icon={<CloseOutlined />} onClick={() => setSelected([])}>
+            取消选择
+          </Button>
+        </Space>
+      ) : (
+        <Space wrap>
+          <Button danger icon={<RedoOutlined />} onClick={doClear}>
+            清空回收站
+          </Button>
+          <Button icon={<ReloadOutlined />} onClick={() => void load()}>
+            刷新
+          </Button>
+        </Space>
+      )}
+      <div className="table-scroll" style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         <Spin spinning={loading}>
           <Table
             rowKey={nodeKey}

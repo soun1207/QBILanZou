@@ -3,7 +3,7 @@ import { create } from "zustand";
 import { message } from "antd";
 import { api, AccountInfo, FileNode, SyncFolderStatus, Task } from "./api";
 
-export type ViewKind = "files" | "recycle" | "sync" | "settings";
+export type ViewKind = "files" | "shares" | "records" | "recycle" | "sync" | "settings";
 
 interface Crumb {
   id: number;
@@ -24,6 +24,8 @@ interface AppStore {
   syncStatuses: SyncFolderStatus[];
   /** 目录树刷新信号：新建/重命名/删除/移动/恢复 后 +1 */
   treeVersion: number;
+  /** 点击“我的文件”时递增，通知文件页清理本地筛选和选择状态 */
+  fileNavVersion: number;
   /** 冷启动自动登录进行中（登录窗显示取消按钮） */
   autoLoggingIn: boolean;
   /** 已登录状态下打开登录窗换号（QQ 式"登录其他账号"，取消可返回原会话） */
@@ -35,12 +37,18 @@ interface AppStore {
   login: (username: string, password: string, remember?: boolean) => Promise<void>;
   logout: () => Promise<void>;
   refreshAccount: () => Promise<void>;
+  /** 右上角刷新：容量 + 当前目录 + 目录树 + 同步状态，一次刷全 */
+  refreshAll: () => Promise<void>;
   setView: (v: ViewKind) => void;
+  goRoot: () => Promise<void>;
   openFolder: (id: number, name: string) => Promise<void>;
   jumpTo: (index: number) => Promise<void>;
   refresh: () => Promise<void>;
   setTransfers: (t: Task[]) => void;
+  /** 切换传输面板；开关状态落 settings，下次启动恢复 */
   toggleTransferPanel: (open?: boolean) => void;
+  /** 启动时读回上次的传输面板开关（boot 里调，失败按关闭处理） */
+  restoreTransferPanel: () => Promise<void>;
   setSyncStatuses: (s: SyncFolderStatus[]) => void;
   refreshSyncStatuses: () => Promise<void>;
   bumpTree: () => void;
@@ -61,6 +69,9 @@ let autoLoginEpoch = 0;
  */
 let navSeq = 0;
 
+/** 传输面板开关的持久化键（settings 表） */
+const TRANSFER_OPEN_KEY = "transfer_panel_open";
+
 export const useStore = create<AppStore>((set, get) => ({
   booted: false,
   loggedIn: false,
@@ -74,6 +85,7 @@ export const useStore = create<AppStore>((set, get) => ({
   transferOpen: false,
   syncStatuses: [],
   treeVersion: 0,
+  fileNavVersion: 0,
   autoLoggingIn: false,
   reloginMode: false,
   reloginUser: null,
@@ -81,6 +93,8 @@ export const useStore = create<AppStore>((set, get) => ({
   boot: async () => {
     // 先亮出登录窗（固定尺寸），再按勾选决定是否自动登录
     set({ booted: true });
+    // 传输面板开关与登录无关，先恢复（失败按默认的关闭处理）
+    await get().restoreTransferPanel();
     try {
       const auto = await api.settingGet("auto_login").catch(() => null);
       if (auto !== "1") return;
@@ -124,6 +138,20 @@ export const useStore = create<AppStore>((set, get) => ({
   refreshAccount: async () => {
     const acc = await api.accountRefresh();
     set({ account: acc });
+  },
+
+  // 右上角刷新按钮：不止刷容量，也要立刻反映云端的增删。
+  // 容量与列表并行发（互不依赖），任一失败都不影响另一个：
+  // 串行 await 时容量请求一失败，列表就永远刷不到了。
+  // refresh() 内部自带 navSeq 竞态保护与失败提示，这里不重复报错。
+  refreshAll: async () => {
+    // 目录树按 treeVersion 重拉已展开的层；同步状态顺带更新
+    get().bumpTree();
+    await Promise.allSettled([
+      get().refreshAccount(),
+      get().refresh(),
+      get().refreshSyncStatuses(),
+    ]);
   },
 
   openFolder: async (id, name) => {
@@ -182,8 +210,24 @@ export const useStore = create<AppStore>((set, get) => ({
 
   setView: (v) => set({ view: v }),
 
+  goRoot: async () => {
+    set((s) => ({ fileNavVersion: s.fileNavVersion + 1, view: "files" }));
+    await get().openFolder(0, "全部文件");
+  },
+
   toggleTransferPanel: (open) =>
-    set((s) => ({ transferOpen: open ?? !s.transferOpen })),
+    set((s) => {
+      const next = open ?? !s.transferOpen;
+      // 记住开关状态：写失败（设置表不可用）不影响本次交互，静默即可
+      void api.settingSet(TRANSFER_OPEN_KEY, next ? "1" : "0").catch(() => {});
+      return { transferOpen: next };
+    }),
+
+  // 默认关闭：上传/下载不再自动弹面板，首次启动弹一个空面板没有意义。
+  restoreTransferPanel: async () => {
+    const v = await api.settingGet(TRANSFER_OPEN_KEY).catch(() => null);
+    if (v === "1") set({ transferOpen: true });
+  },
 
   setSyncStatuses: (s) => set({ syncStatuses: s }),
 

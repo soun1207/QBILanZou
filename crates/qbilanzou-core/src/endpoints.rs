@@ -39,4 +39,9 @@ pub mod paths {
     pub const FILE_RESUME: &str = "/file/resume";
     pub const SEARCH_LIST: &str = "/record/search/list";
     pub const SHARE_URL: &str = "/share/url";
+    // M4：我的分享 / 操作记录
+    pub const SHARE_LIST: &str = "/record/share/list";
+    pub const SHARE_CANCEL: &str = "/share/cancel";
+    pub const RECORD_OPEN_LIST: &str = "/record/open/list";
+    pub const RECORD_TRANSFER_LIST: &str = "/record/transfer/list";
 }

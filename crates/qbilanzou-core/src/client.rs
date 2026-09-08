@@ -886,10 +886,24 @@ impl QbIlanZouClient {
 
     /// 创建文件分享链接。`code` 传 4 位提取码或空串；`term_days`=1/7/30，0=永久。
     pub async fn share_create(&self, file_id: i64, code: &str, term_days: i64) -> Result<String> {
+        self.share_save(None, &[file_id], &[], code, term_days).await
+    }
+
+    /// 分享的创建与编辑是同一个端点：`share_id=None` 建新的，
+    /// `Some(id)` 就地改（term/提取码即时生效，shareUrl 不变——实测 2026-09-08）。
+    /// 文件与文件夹分列提交，都用逗号拼接（与删除/恢复同一套约定）。
+    pub async fn share_save(
+        &self,
+        share_id: Option<i64>,
+        file_ids: &[i64],
+        folder_ids: &[i64],
+        code: &str,
+        term_days: i64,
+    ) -> Result<String> {
         let body = json!({
-            "shareId": "",
-            "fileIds": file_id.to_string(),
-            "folderIds": "",
+            "shareId": share_id.map(|i| i.to_string()).unwrap_or_default(),
+            "fileIds": ids_joined(file_ids),
+            "folderIds": ids_joined(folder_ids),
             "code": code,
             "amt": "",
             "term": term_days,
@@ -907,6 +921,93 @@ impl QbIlanZouClient {
             .map(str::to_string)
             .ok_or_else(|| Error::Other(format!("分享响应缺少 shareUrl: {:?}", resp.msg)))
     }
+
+    /// 我的分享列表（自动翻页）。
+    pub async fn share_list(&self) -> Result<Vec<crate::types::ShareItem>> {
+        let mut items = Vec::new();
+        let mut page: i64 = 1;
+        loop {
+            let q: Vec<(&str, String)> = vec![
+                ("offset", page.to_string()),
+                ("limit", PAGE_SIZE.to_string()),
+            ];
+            let resp: crate::types::ShareListResp = self
+                .proved_json(paths::SHARE_LIST, Method::GET, &q, None)
+                .await?;
+            let page_len = resp.list.len();
+            let has_more = page < resp.total_page && page < MAX_PAGES;
+            items.extend(resp.list);
+            if !has_more {
+                if page_truncated(resp.total_page, page_len) {
+                    return Err(Error::Other(format!(
+                        "分享列表不完整：服务端未返回 totalPage 且第 {page} 页已满 {page_len} 条，后续条目可能缺失"
+                    )));
+                }
+                break;
+            }
+            page += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        Ok(items)
+    }
+
+    /// 取消分享（可批量）。body 是逗号拼接的 `shareIds`（实测 2026-09-08）。
+    pub async fn share_cancel(&self, share_ids: &[i64]) -> Result<()> {
+        if share_ids.is_empty() {
+            return Ok(());
+        }
+        self.proved_request(
+            paths::SHARE_CANCEL,
+            Method::POST,
+            &[],
+            Some(json!({ "shareIds": ids_joined(share_ids) })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    // ---------- 操作记录（M4） ----------
+
+    /// 最近打开 / 最近转存（自动翻页）。两个端点响应结构相同，共用一份实现。
+    pub async fn record_list(&self, kind: RecordKind) -> Result<Vec<crate::types::RecordItem>> {
+        let path = match kind {
+            RecordKind::Open => paths::RECORD_OPEN_LIST,
+            RecordKind::Transfer => paths::RECORD_TRANSFER_LIST,
+        };
+        let mut items = Vec::new();
+        let mut page: i64 = 1;
+        loop {
+            let q: Vec<(&str, String)> = vec![
+                ("offset", page.to_string()),
+                ("limit", PAGE_SIZE.to_string()),
+            ];
+            let resp: crate::types::RecordListResp =
+                self.proved_json(path, Method::GET, &q, None).await?;
+            let page_len = resp.list.len();
+            let has_more = page < resp.total_page && page < MAX_PAGES;
+            items.extend(resp.list);
+            if !has_more {
+                if page_truncated(resp.total_page, page_len) {
+                    return Err(Error::Other(format!(
+                        "操作记录不完整：服务端未返回 totalPage 且第 {page} 页已满 {page_len} 条，后续条目可能缺失"
+                    )));
+                }
+                break;
+            }
+            page += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        Ok(items)
+    }
+}
+
+/// 操作记录的两个页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    /// 最近打开
+    Open,
+    /// 最近转存
+    Transfer,
 }
 
 fn ids_joined(ids: &[i64]) -> String {
@@ -1171,5 +1272,136 @@ mod tests {
         let err = c.user_id().await.unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("phone1") && msg.contains("userId"), "unexpected: {msg}");
+    }
+
+    /// 分享的创建与编辑是同一个端点，靠 `shareId` 空/非空区分（实测 2026-09-08）。
+    /// 这里锁住请求体形状：写错就会变成"编辑时又建了一条新分享"。
+    #[tokio::test]
+    async fn share_save_distinguishes_create_from_edit_by_share_id() {
+        let server = MockServer::start().await;
+        mount_login_flow(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/proved/share/url"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"code": 200, "shareUrl": "https://www.ilanzou.com/s/X"}),
+            ))
+            .mount(&server)
+            .await;
+
+        let conf = Conf { base: server.uri(), ..Conf::default() };
+        let c = QbIlanZouClient::new(conf).unwrap();
+        c.login("user", "pass").await.unwrap();
+
+        c.share_create(11, "", 7).await.unwrap();
+        c.share_save(Some(99), &[11, 12], &[7], "1a2b", 30).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let bodies: Vec<Value> = reqs
+            .iter()
+            .filter(|r| r.url.path() == "/proved/share/url")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["shareId"], "", "新建时 shareId 必须是空串");
+        assert_eq!(bodies[0]["fileIds"], "11");
+        assert_eq!(bodies[1]["shareId"], "99", "编辑要带上被改的 shareId");
+        assert_eq!(bodies[1]["fileIds"], "11,12", "多个 id 逗号拼接");
+        assert_eq!(bodies[1]["folderIds"], "7", "文件夹也能分享");
+        assert_eq!(bodies[1]["term"], 30);
+        assert_eq!(bodies[1]["code"], "1a2b");
+    }
+
+    /// 取消分享的 body 是逗号拼接的 `shareIds`（实测）；空数组不该发请求。
+    #[tokio::test]
+    async fn share_cancel_joins_ids_and_skips_empty() {
+        let server = MockServer::start().await;
+        mount_login_flow(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/proved/share/cancel"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": 200})))
+            .mount(&server)
+            .await;
+
+        let conf = Conf { base: server.uri(), ..Conf::default() };
+        let c = QbIlanZouClient::new(conf).unwrap();
+        c.login("user", "pass").await.unwrap();
+
+        c.share_cancel(&[]).await.unwrap();
+        c.share_cancel(&[1, 2, 3]).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let bodies: Vec<Value> = reqs
+            .iter()
+            .filter(|r| r.url.path() == "/proved/share/cancel")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 1, "空数组不发请求");
+        assert_eq!(bodies[0]["shareIds"], "1,2,3");
+    }
+
+    /// 分享列表要解出嵌套的 fileList（文件名/大小/下载数都在里面，
+    /// 顶层只有 fileIds 这一串 id）。
+    #[tokio::test]
+    async fn share_list_parses_nested_file_list() {
+        let server = MockServer::start().await;
+        mount_login_flow(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/proved/record/share/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 200, "offset": 1, "total": 1, "totalPage": 1,
+                "list": [{
+                    "shareId": 4538150,
+                    "shareUrl": "https://www.ilanzou.com/s/UTQ703bG",
+                    "code": "", "term": 7, "fileIds": "39905057617", "folderIds": null,
+                    "addTime": "2026-09-08 23:02:27",
+                    "fileList": [{
+                        "fileId": 39905057617_i64, "fileName": "a.rar", "fileSize": 127456,
+                        "fileType": 1, "fileDownloads": 3, "updTime": "2026-09-08 23:00:59"
+                    }]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let conf = Conf { base: server.uri(), ..Conf::default() };
+        let c = QbIlanZouClient::new(conf).unwrap();
+        c.login("user", "pass").await.unwrap();
+
+        let list = c.share_list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].share_id, 4538150);
+        assert_eq!(list[0].term, 7);
+        assert_eq!(list[0].file_list.len(), 1);
+        assert_eq!(list[0].file_list[0].file_name.as_deref(), Some("a.rar"));
+        assert_eq!(list[0].file_list[0].file_downloads, 3);
+    }
+
+    /// 最近打开与最近转存是两个端点、同一套字段：kind 必须选对路径。
+    #[tokio::test]
+    async fn record_list_routes_by_kind() {
+        let server = MockServer::start().await;
+        mount_login_flow(&server).await;
+        for p in ["/proved/record/open/list", "/proved/record/transfer/list"] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "code": 200, "offset": 1, "total": 1, "totalPage": 1,
+                    "list": [{
+                        "fileId": 1, "fileName": p, "fileSize": 10, "fileType": 1,
+                        "updTime": "2026-09-08 23:02:22"
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        let conf = Conf { base: server.uri(), ..Conf::default() };
+        let c = QbIlanZouClient::new(conf).unwrap();
+        c.login("user", "pass").await.unwrap();
+
+        let open = c.record_list(RecordKind::Open).await.unwrap();
+        let tr = c.record_list(RecordKind::Transfer).await.unwrap();
+        assert_eq!(open[0].file_name.as_deref(), Some("/proved/record/open/list"));
+        assert_eq!(tr[0].file_name.as_deref(), Some("/proved/record/transfer/list"));
     }
 }

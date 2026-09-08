@@ -271,3 +271,88 @@ pub struct ShareUrlData {
     #[serde(rename = "shareUrl", default)]
     pub url: Option<String>,
 }
+
+/// 我的分享列表里每条分享携带的文件条目（`fileList` 元素）。
+/// 字段名与文件列表不同（这里恒为 `fileId`/`fileName`，没有 folder 变体），
+/// 所以不复用 `ListItem`。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShareFile {
+    #[serde(rename = "fileId", default)]
+    pub file_id: i64,
+    #[serde(rename = "fileName", default)]
+    pub file_name: Option<String>,
+    /// 单位 KB（同文件列表）
+    #[serde(rename = "fileSize", default)]
+    pub file_size: i64,
+    #[serde(rename = "fileType", default)]
+    pub file_type: i64,
+    #[serde(rename = "fileDownloads", default)]
+    pub file_downloads: i64,
+    #[serde(rename = "updTime", default)]
+    pub upd_time: Option<String>,
+}
+
+/// 我的分享的一行（`GET /proved/record/share/list`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShareItem {
+    #[serde(rename = "shareId", default)]
+    pub share_id: i64,
+    #[serde(rename = "shareUrl", default)]
+    pub share_url: Option<String>,
+    /// 提取码，空串 = 无
+    #[serde(default)]
+    pub code: Option<String>,
+    /// 有效期（天）：1 / 7 / 30 / 0=永久
+    #[serde(default)]
+    pub term: i64,
+    #[serde(rename = "fileIds", default)]
+    pub file_ids: Option<String>,
+    #[serde(rename = "folderIds", default)]
+    pub folder_ids: Option<String>,
+    #[serde(rename = "addTime", default)]
+    pub add_time: Option<String>,
+    #[serde(rename = "updTime", default)]
+    pub upd_time: Option<String>,
+    #[serde(rename = "fileList", default)]
+    pub file_list: Vec<ShareFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShareListResp {
+    #[serde(default)]
+    pub total: i64,
+    #[serde(rename = "totalPage", default)]
+    pub total_page: i64,
+    #[serde(default)]
+    pub list: Vec<ShareItem>,
+}
+
+// ---------- 操作记录 ----------
+
+/// 最近打开 / 最近转存的一行（`/proved/record/open/list`、
+/// `/proved/record/transfer/list`）。两个端点同一套字段。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecordItem {
+    #[serde(rename = "fileId", default)]
+    pub file_id: i64,
+    #[serde(rename = "fileName", default)]
+    pub file_name: Option<String>,
+    /// 单位 KB（同文件列表）
+    #[serde(rename = "fileSize", default)]
+    pub file_size: i64,
+    #[serde(rename = "fileType", default)]
+    pub file_type: i64,
+    /// 记录时间（打开时间 / 转存时间）
+    #[serde(rename = "updTime", default)]
+    pub upd_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecordListResp {
+    #[serde(default)]
+    pub total: i64,
+    #[serde(rename = "totalPage", default)]
+    pub total_page: i64,
+    #[serde(default)]
+    pub list: Vec<RecordItem>,
+}

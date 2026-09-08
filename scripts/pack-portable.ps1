@@ -1,4 +1,5 @@
-# 打包绿色版 → Release\（仅绿色版 zip；NSIS/MSI 安装包留在 target\release\bundle\，由发布流程收取）
+# 打包绿色版 → Release\（发布物只有绿色版 zip；构建用 pnpm tauri build --no-bundle 即可，
+# 不需要 NSIS/MSI，也不需要签名环境变量。详见 docs\RELEASE.md）
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $exe = Join-Path $root "target\release\qbilanzou.exe"
@@ -17,6 +18,15 @@ $tmp = Join-Path $env:TEMP "QBILanZou.exe"
 Copy-Item $exe $tmp -Force
 Compress-Archive -Path $tmp -DestinationPath $zip -Force
 Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+
+# 安装包类产物不作为发布物，顺手清掉（完整构建后残留的 bundle/nsis/wix）
+foreach ($d in @("bundle", "nsis", "wix")) {
+    $p = Join-Path $root "target\release\$d"
+    if (Test-Path $p) {
+        Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
+        "已清理 target\release\$d"
+    }
+}
 
 "打包完成，Release\ 目录内容："
 Get-ChildItem $rel | ForEach-Object { "{0,8:N1} MB  {1}" -f ($_.Length / 1MB), $_.Name }

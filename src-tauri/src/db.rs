@@ -37,7 +37,8 @@ impl Db {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 sync_id INTEGER,
-                owner TEXT
+                owner TEXT,
+                part_path TEXT
             );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -75,6 +76,9 @@ impl Db {
         // 多账号隔离：同步目录归属账号。旧行为 NULL，首个登录账号认领
         // （sync_state 通过 sync_id 关联本表，归属随目录走，不必加列）。
         ensure_column(&conn, "sync_folders", "owner", "owner TEXT").map_err(|e| e.to_string())?;
+        // 下载断点续传：暂停时保留的 .part 路径。没有它，重启后"已暂停"的下载
+        // 找不到自己那半截文件，只能从头传（而 .part 还会被当成垃圾清掉）。
+        ensure_column(&conn, "transfers", "part_path", "part_path TEXT").map_err(|e| e.to_string())?;
         migrate_sync_state_pk(&conn).map_err(|e| e.to_string())?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -93,14 +97,14 @@ impl Db {
         let state = serde_state(t.state);
         let conn = lock(&self.conn);
         conn.execute(
-            r#"INSERT INTO transfers (id, kind, name, local_path, remote_folder, file_id, size, transferred, state, error, created_at, updated_at, sync_id, owner)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            r#"INSERT INTO transfers (id, kind, name, local_path, remote_folder, file_id, size, transferred, state, error, created_at, updated_at, sync_id, owner, part_path)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                ON CONFLICT(id) DO UPDATE SET
                  kind=excluded.kind, name=excluded.name, local_path=excluded.local_path,
                  remote_folder=excluded.remote_folder,
                  file_id=excluded.file_id, size=excluded.size, transferred=excluded.transferred,
                  state=excluded.state, error=excluded.error, updated_at=excluded.updated_at,
-                 sync_id=excluded.sync_id, owner=excluded.owner"#,
+                 sync_id=excluded.sync_id, owner=excluded.owner, part_path=excluded.part_path"#,
             rusqlite::params![
                 t.id as i64,
                 serde_kind(t.kind),
@@ -116,6 +120,7 @@ impl Db {
                 now_str(),
                 t.sync_id,
                 t.owner,
+                t.part_path,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -141,13 +146,16 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
-    /// 启动恢复：读取未完成任务（queued/running→queued），含 sync_id 归属。
+    /// 启动恢复：读取未完成任务（queued/running→queued，paused 保持 paused），含 sync_id 归属。
+    ///
+    /// 已暂停的任务**不能**跟着恢复成 Queued：那样一登录 activate() 就把它派发出去，
+    /// 用户上次明确按下的"暂停"在重启后自己失效了。它留在列表里等用户点"继续"。
     pub fn transfers_load_open(&self) -> Result<Vec<Task>, String> {
         let conn = lock(&self.conn);
         let mut stmt = conn
             .prepare(
-                "SELECT id, kind, name, local_path, remote_folder, file_id, size, transferred, error, created_at, sync_id, owner
-                 FROM transfers WHERE state IN ('queued','running') ORDER BY id",
+                "SELECT id, kind, name, local_path, remote_folder, file_id, size, transferred, error, created_at, sync_id, owner, state, part_path
+                 FROM transfers WHERE state IN ('queued','running','paused') ORDER BY id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -165,6 +173,8 @@ impl Db {
                     created_at: r.get::<_, String>(9)?,
                     sync_id: r.get::<_, Option<i64>>(10)?,
                     owner: r.get::<_, Option<String>>(11)?,
+                    state: r.get::<_, String>(12)?,
+                    part_path: r.get::<_, Option<String>>(13)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -183,8 +193,13 @@ impl Db {
             );
             task.transferred = row.transferred;
             task.error = row.error;
-            task.state = TaskState::Queued;
+            task.state = if row.state == "paused" {
+                TaskState::Paused
+            } else {
+                TaskState::Queued
+            };
             task.sync_id = row.sync_id;
+            task.part_path = row.part_path;
             // 空串按"无归属"处理：旧库遗留行会被首个登录账号采纳。
             task.owner = row.owner.filter(|s| !s.is_empty());
             task.created_at = row.created_at;
@@ -449,6 +464,8 @@ struct Row {
     created_at: String,
     sync_id: Option<i64>,
     owner: Option<String>,
+    state: String,
+    part_path: Option<String>,
 }
 
 /// 旧库迁移：表存在但缺某列时补列（幂等）。
@@ -511,6 +528,7 @@ fn serde_state(s: TaskState) -> &'static str {
     match s {
         TaskState::Queued => "queued",
         TaskState::Running => "running",
+        TaskState::Paused => "paused",
         TaskState::Done => "done",
         TaskState::Error => "error",
         TaskState::Cancelled => "cancelled",

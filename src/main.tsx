@@ -4,6 +4,7 @@ import { ConfigProvider, theme, App as AntApp } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import dayjs from "dayjs";
 import "dayjs/locale/zh-cn";
+import "./styles.css";
 import App from "./App";
 
 dayjs.locale("zh-cn");

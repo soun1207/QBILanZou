@@ -16,29 +16,6 @@ use tauri::{Manager, WindowEvent};
 
 use crate::state::AppState;
 
-/// 递归删除预览缓存目录里的 `*.part`（深度上限 `depth`，目录结构是
-/// `preview/<账号>/<文件>`，2 层足够）。这个目录整个由本应用管理，
-/// 里面的 `.part` 不可能是别人的文件，直接删。
-fn sweep_preview_parts(dir: &std::path::Path, depth: u32) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for entry in rd.flatten() {
-        // 不跟随符号链接/junction（L21）：缓存目录里不该有它们，
-        // 跟随下去会把清理动作带出缓存目录之外。
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if meta.is_dir() {
-            if depth > 1 {
-                sweep_preview_parts(&path, depth - 1);
-            }
-        } else if path.extension().is_some_and(|e| e == "part") {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
 pub fn run() {
     logging::init();
     // panic 也要落日志（M12）：expect 触发的 panic 默认只到 stderr，
@@ -85,12 +62,6 @@ pub fn run() {
                 db::Db::open(&data_dir.join("qbilanzou.db")).expect("打开数据库失败"),
             );
 
-            // 预览缓存里的残留临时文件（强杀时 download_file 的清理路径跑不到）。
-            // 下载目录那边由 Engine::new 按恢复出来的任务目标逐个清（见 sweep_stale_parts）。
-            if let Ok(cache) = app.path().app_cache_dir() {
-                sweep_preview_parts(&cache.join("preview"), 2);
-            }
-
             let engine = engine::Engine::new(app.handle().clone(), 3, db.clone());
             let sync = sync::SyncEngine::new(app.handle().clone(), db.clone(), engine.clone(), client.clone());
             sync.start_listeners();
@@ -136,10 +107,19 @@ pub fn run() {
             commands::recycle_clear,
             commands::search_all,
             commands::share_create,
+            commands::share_create_folder,
+            commands::share_list,
+            commands::share_edit,
+            commands::share_cancel,
+            commands::share_clear_expired,
+            commands::record_list,
             commands::transfer_add_uploads,
+            commands::transfer_add_drop,
             commands::transfer_add_download,
             commands::transfer_cancel,
             commands::transfer_retry,
+            commands::transfer_pause,
+            commands::transfer_resume,
             commands::transfer_remove,
             commands::transfer_clear_finished,
             commands::transfer_snapshot,
@@ -153,7 +133,6 @@ pub fn run() {
             commands::sync_repair_folder,
             commands::sync_statuses,
             commands::sync_rescan,
-            commands::preview_file,
             commands::reveal_in_explorer,
         ])
         .on_window_event(|window, event| {

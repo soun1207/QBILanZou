@@ -461,15 +461,15 @@ pub fn ui_window_mode(app: tauri::AppHandle, mode: String) -> Result<(), String>
     match mode.as_str() {
         "login" => {
             let _ = w.set_resizable(false);
-            // 先撤掉 main 模式设的 960×620 最小尺寸，否则 420×420 会被夹回去，
+            // 先撤掉 main 模式设的 1050×670 最小尺寸，否则 420×420 会被夹回去，
             // 登录窗保持在主面板大小（退出登录后必现）。
             let _ = w.set_min_size(None::<tauri::LogicalSize<f64>>);
             let _ = w.set_size(tauri::LogicalSize::new(420.0, 420.0));
         }
         "main" => {
             let _ = w.set_resizable(true);
-            let _ = w.set_min_size(Some(tauri::LogicalSize::new(960.0, 620.0)));
-            let _ = w.set_size(tauri::LogicalSize::new(1080.0, 720.0));
+            let _ = w.set_min_size(Some(tauri::LogicalSize::new(1050.0, 670.0)));
+            let _ = w.set_size(tauri::LogicalSize::new(1050.0, 670.0));
         }
         other => return Err(format!("未知窗口模式: {other}")),
     }
@@ -632,6 +632,105 @@ pub async fn transfer_add_uploads(
     Ok(state.engine.add_uploads(paths, folder_id))
 }
 
+/// 拖拽上传的结果概要（前端据此提示"忽略了几项"）。
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropUploadResult {
+    /// 入队的文件数
+    pub files: u64,
+    /// 展开的文件夹数（顶层拖入的）
+    pub folders: u64,
+    /// 因不可读被跳过的子目录/条目数
+    pub skipped: u64,
+}
+
+/// 拖拽入队：路径可以是文件也可以是文件夹。
+///
+/// 文件夹递归展开，按相对路径在**当前目录**下镜像建同名子目录再上传
+/// （复用同步引擎的 `walk_local` / `ensure_cloud_dir`：隐藏与系统属性文件、
+/// `.` 开头项、符号链接的跳过规则与同步完全一致，不会把 `desktop.ini`
+/// 这类东西传上去，也不会跟着 junction 无限深挖）。
+///
+/// 建目录要联网，所以这个命令是 async 的：整批路径处理完才返回，
+/// 前端拿到计数后再弹传输面板。单个顶层项失败不影响其余项（记 warn 继续）。
+#[tauri::command]
+pub async fn transfer_add_drop(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    folder_id: i64,
+) -> Result<DropUploadResult, String> {
+    let mut out = DropUploadResult::default();
+    // 一次拖拽共享目录缓存：拖 10 个文件夹进同一个目录时不重复列云端
+    let mut dir_cache: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    dir_cache.insert(String::new(), folder_id);
+    for p in paths {
+        let path = std::path::Path::new(&p);
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!("拖拽项不可读({p}): {e}");
+                out.skipped += 1;
+                continue;
+            }
+        };
+        if meta.is_file() {
+            state.engine.add_uploads(vec![p.clone()], folder_id);
+            out.files += 1;
+            continue;
+        }
+        if !meta.is_dir() {
+            out.skipped += 1;
+            continue;
+        }
+        // 顶层文件夹名即云端一级目录名；其下按相对路径继续镜像
+        let Some(top) = path.file_name().map(|s| s.to_string_lossy().to_string()) else {
+            tracing::warn!("拖拽文件夹取名失败({p})");
+            out.skipped += 1;
+            continue;
+        };
+        let scan = match crate::sync::walk_local(path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("展开拖拽文件夹失败({p}): {e}");
+                out.skipped += 1;
+                continue;
+            }
+        };
+        out.folders += 1;
+        out.skipped += scan.unreadable.len() as u64;
+        for (full, rel, _size, _mtime) in scan.files {
+            // rel 是相对拖入文件夹的路径；云端父目录 = <顶层名>/<rel 的父目录>
+            let parent_rel = match std::path::Path::new(&rel).parent() {
+                Some(par) if !par.as_os_str().is_empty() => {
+                    format!("{top}/{}", par.to_string_lossy().replace('\\', "/"))
+                }
+                _ => top.clone(),
+            };
+            let dir_id = match state
+                .sync
+                .ensure_cloud_dir(folder_id, &parent_rel, &mut dir_cache)
+                .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::warn!("建云端目录失败({parent_rel}): {e}");
+                    out.skipped += 1;
+                    continue;
+                }
+            };
+            state.engine.add_uploads(vec![full], dir_id);
+            out.files += 1;
+        }
+    }
+    tracing::info!(
+        "拖拽上传入队：文件 {} 个，展开文件夹 {} 个，跳过 {} 项",
+        out.files,
+        out.folders,
+        out.skipped
+    );
+    Ok(out)
+}
+
 /// Windows 保留设备名（不分大小写，带扩展名也算保留，如 `CON.txt`）。
 const RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -712,6 +811,24 @@ pub async fn transfer_retry(state: State<'_, AppState>, id: u64) -> Result<(), S
         Ok(())
     } else {
         Err("该任务不可重试".into())
+    }
+}
+
+#[tauri::command]
+pub async fn transfer_pause(state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    if state.engine.pause(id) {
+        Ok(())
+    } else {
+        Err("该任务不可暂停".into())
+    }
+}
+
+#[tauri::command]
+pub async fn transfer_resume(state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    if state.engine.resume(id) {
+        Ok(())
+    } else {
+        Err("该任务不可继续".into())
     }
 }
 
@@ -802,6 +919,187 @@ pub async fn share_create(
         .share_create(file_id, &code, term_days)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn share_create_folder(
+    state: State<'_, AppState>,
+    folder_id: i64,
+    code: String,
+    term_days: i64,
+) -> Result<String, String> {
+    state
+        .client
+        .share_save(None, &[], &[folder_id], &code, term_days)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------- 我的分享（M4） ----------
+
+/// 一条分享（前端表格一行）。文件名/大小/下载数来自嵌套的 `fileList`：
+/// 顶层只有 `fileIds` 那串 id，直接展示对用户毫无意义。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareNode {
+    pub share_id: i64,
+    pub url: String,
+    /// 提取码，空串 = 无
+    pub code: String,
+    /// 有效期（天）：1/7/30，0=永久
+    pub term: i64,
+    pub file_ids: Vec<i64>,
+    pub folder_ids: Vec<i64>,
+    /// 分享内容的显示名：单个直接用文件名，多个显示"A 等 N 项"
+    pub name: String,
+    /// 字节
+    pub size: i64,
+    pub downloads: i64,
+    pub created_at: Option<String>,
+    /// 过期时刻（本地时区字符串）；永久分享为 None
+    pub expires_at: Option<String>,
+    /// 已过期。**由创建时间 + term 在本地推算**：服务端那个 `status`
+    /// 字段实测恒为 0，不能拿来判失效（"清空失效链接"就靠这个）。
+    pub expired: bool,
+}
+
+fn split_ids(s: Option<&str>) -> Vec<i64> {
+    s.unwrap_or("")
+        .split(',')
+        .filter_map(|p| p.trim().parse().ok())
+        .collect()
+}
+
+/// 分享是否已过期，以及过期时刻。`term=0` 是永久。
+/// 服务端时间串是 `%Y-%m-%d %H:%M:%S`，按本地时区解释（与官网显示一致）。
+fn share_expiry(add_time: Option<&str>, term: i64, now: chrono::NaiveDateTime)
+    -> (Option<String>, bool)
+{
+    if term <= 0 {
+        return (None, false);
+    }
+    let Some(t) = add_time
+        .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok())
+    else {
+        // 解析不出创建时间就不敢判失效：误判会让"清空失效链接"删掉有效分享
+        return (None, false);
+    };
+    let end = t + chrono::Duration::days(term);
+    (Some(end.format("%Y-%m-%d %H:%M:%S").to_string()), end <= now)
+}
+
+fn to_share_node(s: qbilanzou_core::types::ShareItem, now: chrono::NaiveDateTime) -> ShareNode {
+    let files = &s.file_list;
+    let first = files.first().and_then(|f| f.file_name.clone()).unwrap_or_default();
+    let name = if files.len() > 1 {
+        format!("{first} 等 {} 项", files.len())
+    } else {
+        first
+    };
+    let (expires_at, expired) = share_expiry(s.add_time.as_deref(), s.term, now);
+    ShareNode {
+        share_id: s.share_id,
+        url: s.share_url.unwrap_or_default(),
+        code: s.code.unwrap_or_default(),
+        term: s.term,
+        file_ids: split_ids(s.file_ids.as_deref()),
+        folder_ids: split_ids(s.folder_ids.as_deref()),
+        name,
+        size: files.iter().map(|f| f.file_size * 1024).sum(),
+        downloads: files.iter().map(|f| f.file_downloads).sum(),
+        created_at: s.add_time,
+        expires_at,
+        expired,
+    }
+}
+
+#[tauri::command]
+pub async fn share_list(state: State<'_, AppState>) -> Result<Vec<ShareNode>, String> {
+    let items = state.client.share_list().await.map_err(|e| e.to_string())?;
+    let now = chrono::Local::now().naive_local();
+    Ok(items.into_iter().map(|s| to_share_node(s, now)).collect())
+}
+
+/// 编辑一条已有分享（改有效期/提取码）。文件与文件夹 id 原样回传——
+/// 端点是"整体保存"，漏传就等于把分享内容改空了。
+#[tauri::command]
+pub async fn share_edit(
+    state: State<'_, AppState>,
+    share_id: i64,
+    file_ids: Vec<i64>,
+    folder_ids: Vec<i64>,
+    code: String,
+    term_days: i64,
+) -> Result<String, String> {
+    state
+        .client
+        .share_save(Some(share_id), &file_ids, &folder_ids, &code, term_days)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn share_cancel(state: State<'_, AppState>, share_ids: Vec<i64>) -> Result<(), String> {
+    state
+        .client
+        .share_cancel(&share_ids)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 清空失效链接。**服务端没有这个端点**（实测 /share/clear 等一律 404），
+/// 官网那个按钮也是前端自己挑出过期项再逐条取消——这里同样：
+/// 重新拉一次列表（不信任前端传来的判断），本地算出已过期的，批量取消。
+/// 返回清掉的条数。
+#[tauri::command]
+pub async fn share_clear_expired(state: State<'_, AppState>) -> Result<usize, String> {
+    let items = state.client.share_list().await.map_err(|e| e.to_string())?;
+    let now = chrono::Local::now().naive_local();
+    let ids: Vec<i64> = items
+        .into_iter()
+        .map(|s| to_share_node(s, now))
+        .filter(|s| s.expired)
+        .map(|s| s.share_id)
+        .collect();
+    let n = ids.len();
+    state.client.share_cancel(&ids).await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+// ---------- 操作记录（M4） ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordNode {
+    pub file_id: i64,
+    pub name: String,
+    /// 字节
+    pub size: i64,
+    pub time: Option<String>,
+}
+
+/// `kind`："open" = 最近打开，"transfer" = 最近转存。
+#[tauri::command]
+pub async fn record_list(
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<Vec<RecordNode>, String> {
+    use qbilanzou_core::client::RecordKind;
+    let k = match kind.as_str() {
+        "open" => RecordKind::Open,
+        "transfer" => RecordKind::Transfer,
+        other => return Err(format!("未知的记录类型: {other}")),
+    };
+    let items = state.client.record_list(k).await.map_err(|e| e.to_string())?;
+    Ok(items
+        .into_iter()
+        .map(|i| RecordNode {
+            file_id: i.file_id,
+            name: i.file_name.unwrap_or_default(),
+            size: i.file_size * 1024,
+            time: i.upd_time,
+        })
+        .collect())
 }
 
 // ---------- 传输管理（M2） ----------
@@ -963,190 +1261,15 @@ pub async fn sync_rescan(state: State<'_, AppState>) -> Result<(), String> {
     state.sync.rescan_all().await
 }
 
-// ---------- 预览（M2） ----------
-
-const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
-const TEXT_EXTS: &[&str] = &[
-    "txt", "md", "json", "js", "ts", "jsx", "tsx", "py", "rs", "go", "java", "c", "cpp", "h",
-    "css", "html", "xml", "yml", "yaml", "ini", "toml", "csv", "log", "bat", "ps1", "sh", "sql",
-];
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewData {
-    pub kind: String,
-    pub data_url: Option<String>,
-    pub content: Option<String>,
-    pub truncated: bool,
-}
-
-#[tauri::command]
-pub async fn preview_file(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    file_id: i64,
-    name: String,
-    size: i64,
-) -> Result<PreviewData, String> {
-    use base64::Engine;
-    let ext = std::path::Path::new(&name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let is_image = IMAGE_EXTS.contains(&ext.as_str());
-    let is_text = TEXT_EXTS.contains(&ext.as_str());
-    const IMAGE_MAX: i64 = 20 * 1024 * 1024;
-    const TEXT_MAX: i64 = 4 * 1024 * 1024;
-
-    // 先按扩展名与大小门槛决定要不要下载——不支持预览的（如视频/压缩包）
-    // 直接返回，不再为了一个"不支持预览"提示下载整个大文件。
-    if !is_image && !is_text {
-        return Ok(PreviewData { kind: "none".into(), data_url: None, content: None, truncated: false });
-    }
-    if is_image && size > IMAGE_MAX {
-        return Ok(PreviewData { kind: "image".into(), data_url: None, content: None, truncated: true });
-    }
-    if is_text && size > TEXT_MAX {
-        return Ok(PreviewData { kind: "text".into(), data_url: None, content: None, truncated: true });
-    }
-
-    // 缓存按账号分目录：file_id 是账号内自增的，跨账号会撞号——
-    // 不分目录时 B 账号预览会直接命中 A 账号同号文件的缓存，看到别人的内容。
-    // 目录名用官方数字 ID（不是手机号），拿不到时退回 "anon"。
-    let owner_key = {
-        let acc = state.account.read().await;
-        acc.as_ref()
-            .map(|a| {
-                let raw = if a.account.is_empty() { &a.login_user } else { &a.account };
-                raw.chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect::<String>()
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "anon".into())
-    };
-    let cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("preview")
-        .join(&owner_key);
-    let safe_name: String = name
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-        // 截断超长文件名：Windows 路径组件上限 255，再扣掉前缀与目录名的余量（L13）
-        .take(120)
-        .collect();
-    // 缓存键带内容版本（file_id + size，L13）：云端同 id 内容更新后 size 变化，
-    // 不命中旧缓存；否则预览会一直显示更新前的内容。
-    let dest = cache_dir.join(format!("{file_id}_{size}_{safe_name}"));
-
-    const TEXT_LIMIT: usize = 256 * 1024;
-    if !dest.exists() {
-        let client = state.client.clone();
-        let d = dest.clone();
-        // 下载到缓存（阻塞长任务放 runtime 里即可）。
-        // 文本只取开头：反正只显示前 TEXT_LIMIT，多下的部分纯属浪费流量和等待。
-        // 多要 1 字节，好让下面 `len() > TEXT_LIMIT` 仍能判出"内容被截断"。
-        let r = if is_text {
-            client.download_head(file_id, &d, TEXT_LIMIT as u64 + 1).await
-        } else {
-            client.download_file(file_id, &d, None, None).await
-        };
-        r.map_err(|e| format!("预览下载失败: {e}"))?;
-        // 按 preview 根（含各账号子目录）统计，配额是全局 200MB 而非每账号 200MB
-        evict_preview_cache(cache_dir.parent().unwrap_or(&cache_dir), 200 * 1024 * 1024);
-    }
-
-    if is_image {
-        let bytes = tokio::fs::read(&dest).await.map_err(|e| e.to_string())?;
-        if bytes.len() as i64 > IMAGE_MAX {
-            return Ok(PreviewData { kind: "image".into(), data_url: None, content: None, truncated: true });
-        }
-        let mime = match ext.as_str() {
-            "png" => "image/png",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            "webp" => "image/webp",
-            _ => "image/jpeg",
-        };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        Ok(PreviewData {
-            kind: "image".into(),
-            data_url: Some(format!("data:{mime};base64,{b64}")),
-            content: None,
-            truncated: false,
-        })
-    } else {
-        // 复核实际落盘大小：上面的门槛用的是前端传来的 size，云端/前端不一致时
-        // 会把一个几百 MB 的"小文本"整个读进内存（图片分支已有同样的复核）。
-        // 正常路径下这里最多 TEXT_LIMIT+1 字节（download_head 截过），
-        // 旧缓存文件可能是整份的，所以这道复核仍要留着。
-        let real = tokio::fs::metadata(&dest).await.map(|m| m.len()).unwrap_or(0);
-        if real as i64 > TEXT_MAX {
-            return Ok(PreviewData { kind: "text".into(), data_url: None, content: None, truncated: true });
-        }
-        let bytes = tokio::fs::read(&dest).await.map_err(|e| e.to_string())?;
-        let truncated = bytes.len() > TEXT_LIMIT;
-        let cut = bytes.len().min(TEXT_LIMIT);
-        let text = String::from_utf8_lossy(&bytes[..cut]).to_string();
-        Ok(PreviewData {
-            kind: "text".into(),
-            data_url: None,
-            content: Some(text),
-            truncated,
-        })
-    }
-}
-
-/// 预览缓存总量控制：超出上限时按最旧优先删除，避免缓存目录无限增长。
-/// 遍历一层子目录（缓存按账号分目录），配额对整个 preview 根生效。
-fn evict_preview_cache(dir: &std::path::Path, keep_bytes: u64) {
-    fn collect(
-        dir: &std::path::Path,
-        depth: u32,
-        files: &mut Vec<(std::time::SystemTime, u64, std::path::PathBuf)>,
-        total: &mut u64,
-    ) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let Ok(meta) = e.metadata() else { continue };
-            if meta.is_dir() {
-                if depth > 0 {
-                    collect(&e.path(), depth - 1, files, total);
-                }
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            *total = total.saturating_add(meta.len());
-            files.push((mtime, meta.len(), e.path()));
-        }
-    }
-
-    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
-    let mut total: u64 = 0;
-    collect(dir, 1, &mut files, &mut total);
-    if total <= keep_bytes {
-        return;
-    }
-    files.sort(); // 最旧在前
-    let mut excess = total - keep_bytes;
-    for (_, len, path) in files {
-        if excess == 0 {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            excess = excess.saturating_sub(len);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_download_dest, sanitize_file_name};
+    use super::{
+        sanitize_download_dest, sanitize_file_name, share_expiry, split_ids, to_share_node,
+    };
+
+    fn at(s: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+    }
 
     /// L28：云端文件名不可信，非法字符/保留名/结尾点空格都要清洗，
     /// `..` 与绝对路径注入必须失效。
@@ -1182,5 +1305,69 @@ mod tests {
         // 正常路径不受影响
         let got = sanitize_download_dest(r"D:\下载\报告.pdf").unwrap();
         assert!(got.ends_with("报告.pdf"));
+    }
+
+    /// 失效判定完全在本地算（服务端的 status 实测恒为 0，指望不上）。
+    /// term=0 是永久；创建时间解析不出来时**不判失效**——
+    /// "清空失效链接"照这个结果批量取消，误判就是删掉用户还在用的分享。
+    #[test]
+    fn share_expiry_computed_locally_and_fails_safe() {
+        let now = at("2026-09-09 12:00:00");
+
+        let (end, expired) = share_expiry(Some("2026-09-08 23:02:27"), 7, now);
+        assert_eq!(end.as_deref(), Some("2026-09-15 23:02:27"));
+        assert!(!expired, "7 天期还剩 6 天");
+
+        let (end, expired) = share_expiry(Some("2026-09-01 10:00:00"), 1, now);
+        assert_eq!(end.as_deref(), Some("2026-09-02 10:00:00"));
+        assert!(expired, "1 天期早已过");
+
+        // 永久：没有过期时刻，永不失效
+        assert_eq!(share_expiry(Some("2020-01-01 00:00:00"), 0, now), (None, false));
+        // 创建时间缺失/格式不认识：宁可当作有效
+        assert_eq!(share_expiry(None, 7, now), (None, false));
+        assert_eq!(share_expiry(Some("昨天"), 1, now), (None, false));
+    }
+
+    /// 分享行的展示字段来自嵌套的 fileList（顶层只有一串 id）；
+    /// 多文件分享要有个说得过去的名字，大小按 KB→字节换算。
+    #[test]
+    fn to_share_node_summarizes_nested_files() {
+        use qbilanzou_core::types::{ShareFile, ShareItem};
+        let mk = |name: &str, kb: i64, dl: i64| ShareFile {
+            file_id: 1,
+            file_name: Some(name.into()),
+            file_size: kb,
+            file_type: 1,
+            file_downloads: dl,
+            upd_time: None,
+        };
+        let item = ShareItem {
+            share_id: 7,
+            share_url: Some("https://www.ilanzou.com/s/X".into()),
+            code: Some("1a2b".into()),
+            term: 7,
+            file_ids: Some("11,12".into()),
+            folder_ids: None,
+            add_time: Some("2026-09-08 23:02:27".into()),
+            upd_time: None,
+            file_list: vec![mk("a.rar", 2, 3), mk("b.zip", 3, 4)],
+        };
+        let n = to_share_node(item, at("2026-09-09 12:00:00"));
+        assert_eq!(n.name, "a.rar 等 2 项");
+        assert_eq!(n.size, 5 * 1024, "KB → 字节");
+        assert_eq!(n.downloads, 7);
+        assert_eq!(n.file_ids, vec![11, 12]);
+        assert!(n.folder_ids.is_empty(), "folderIds 为 null 时不能解出垃圾 id");
+        assert!(!n.expired);
+    }
+
+    #[test]
+    fn split_ids_ignores_empty_and_garbage() {
+        assert_eq!(split_ids(Some("1,2,3")), vec![1, 2, 3]);
+        assert_eq!(split_ids(Some(" 4 , 5 ")), vec![4, 5]);
+        assert!(split_ids(Some("")).is_empty());
+        assert!(split_ids(None).is_empty());
+        assert_eq!(split_ids(Some("1,,x,2")), vec![1, 2]);
     }
 }

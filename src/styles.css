@@ -1,0 +1,27 @@
+.directory-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.directory-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.nowrap-table .ant-table-cell {
+  white-space: nowrap;
+}
+
+/* 页面外层固定，表格/内容区域独立滚动；隐藏滚动条但保留滚轮、触控板和键盘滚动。 */
+.table-scroll,
+.page-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.table-scroll::-webkit-scrollbar,
+.page-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}

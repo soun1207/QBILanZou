@@ -83,8 +83,9 @@ export default function SettingsView() {
   };
 
   return (
-    <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 16, overflow: "auto", height: "100%" }}>
-      <Typography.Text strong>设置</Typography.Text>
+    <div style={{ padding: 16, display: "flex", flexDirection: "column", overflow: "hidden", height: "100%", minHeight: 0 }}>
+      <div className="page-scroll" style={{ flex: 1, minHeight: 0, overflow: "auto", display: "flex", flexDirection: "column", gap: 16 }}>
+        <Typography.Text strong>设置</Typography.Text>
 
       <div>
         <Typography.Text>开机自启动</Typography.Text>
@@ -176,6 +177,7 @@ export default function SettingsView() {
           蓝奏云优享版桌面客户端 QBILanZou v{version || "…"} · MIT License ·
           第三方开源项目，与蓝奏云官方无关
         </Typography.Text>
+      </div>
       </div>
     </div>
   );

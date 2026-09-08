@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use futures_util::StreamExt;
-use reqwest::header::{LOCATION, ORIGIN, REFERER};
+use reqwest::header::{CONTENT_RANGE, LOCATION, ORIGIN, RANGE, REFERER};
 use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -16,6 +16,26 @@ use crate::types::RedirectResp;
 
 /// 下载临时文件序号，保证同一进程内两个任务不会写同一个 `.part`。
 static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `download_with` 的可选项。字段多是因为下载有三种用法（整文件 / 只取头部 /
+/// 续传），拆成独立函数会有大段重复；用结构体也避开 too_many_arguments。
+#[derive(Default)]
+pub struct DownloadOpts<'a> {
+    /// 续传：已有的 `.part` 路径。断点偏移取该文件的**实际长度**，
+    /// 不信任调用方记的字节数——两者不一致时以磁盘为准才不会拼出坏文件。
+    pub part: Option<&'a Path>,
+    /// 新建 `.part` 后立即回调其路径，供上层持久化（暂停后才找得回来）。
+    pub on_part: Option<&'a (dyn Fn(&Path) + Send + Sync)>,
+    /// 每收到一个数据块回调（**累计**字节数，含续传的起始偏移）。
+    pub progress: Option<&'a (dyn Fn(u64) + Send + Sync)>,
+    /// 置 true 后尽快中止（返回"已取消"错误）。
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// 中止时保留 `.part`（"暂停"用）。是**动态**标志而非 bool：暂停发生在
+    /// 传输途中，开始时决定不了这一次停下来算暂停还是算取消。
+    pub keep_part: Option<&'a std::sync::atomic::AtomicBool>,
+    /// 只取开头这么多字节（预览用）。与 `part` 互斥——截断的文件不能当续传基础。
+    pub max_bytes: Option<u64>,
+}
 
 impl QbIlanZouClient {
     /// 解析文件下载直链（不跟随重定向，取 302 Location 或 200 JSON 中的 url）。
@@ -156,29 +176,72 @@ impl QbIlanZouClient {
         progress: Option<&(dyn Fn(u64) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<u64> {
-        self.download_inner(file_id, out, progress, cancel, None).await
+        self.download_with(
+            file_id,
+            out,
+            DownloadOpts {
+                progress,
+                cancel,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// 只取文件开头 `max_bytes` 字节（写完即断开连接）。
     /// 给"看一眼"的场景用：文本预览只显示前 256KB，却把 4MB 的文件整个拉下来，
     /// 剩下的流量和等待全是白费的。返回的文件是**截断的**，别当完整文件用。
     pub async fn download_head(&self, file_id: i64, out: &Path, max_bytes: u64) -> Result<u64> {
-        self.download_inner(file_id, out, None, None, Some(max_bytes)).await
+        self.download_with(
+            file_id,
+            out,
+            DownloadOpts {
+                max_bytes: Some(max_bytes),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// 带选项的下载：续传、保留 `.part`、进度、取消、头部截断。
+    /// 三种用法共用一条实现，见 [`DownloadOpts`]。
+    pub async fn download_with(
+        &self,
+        file_id: i64,
+        out: &Path,
+        opts: DownloadOpts<'_>,
+    ) -> Result<u64> {
+        self.download_inner(file_id, out, opts).await
     }
 
     async fn download_inner(
         &self,
         file_id: i64,
         out: &Path,
-        progress: Option<&(dyn Fn(u64) + Send + Sync)>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
-        max_bytes: Option<u64>,
+        opts: DownloadOpts<'_>,
     ) -> Result<u64> {
         use std::sync::atomic::Ordering;
+        let DownloadOpts {
+            part,
+            on_part,
+            progress,
+            cancel,
+            keep_part,
+            max_bytes,
+        } = opts;
         let cancelled_now = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
         if cancelled_now() {
             return Err(Error::Cancelled);
         }
+
+        // 断点偏移取 .part 的**实际长度**：调用方记的字节数可能停在最后一次
+        // 进度回调上（回调是节流的，比落盘少），照那个数续传会丢中间一段，
+        // 而文件长度不变、看起来还"完成"了——坏文件比报错难发现得多。
+        // 截断下载（max_bytes）永远不做续传：它的 .part 本来就不完整。
+        let resume_from: u64 = match (part, max_bytes) {
+            (Some(p), None) => tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        };
 
         // 解析直链是一次独立 HTTP 请求（link client 30s 超时），必须可取消——
         // 否则用户点"取消"后最长要等 30s 才真正停下。每 200ms 轮询一次取消标志，
@@ -197,20 +260,33 @@ impl QbIlanZouClient {
                 }
             }
         };
-        let resp = self
-            .dl
-            .get(&url)
-            .header(REFERER, format!("{}/", self.conf.site))
-            .send()
-            .await?;
+        let mut req = self.dl.get(&url).header(REFERER, format!("{}/", self.conf.site));
+        if resume_from > 0 {
+            req = req.header(RANGE, format!("bytes={resume_from}-"));
+        }
+        let resp = req.send().await?;
         let status = resp.status();
         if !status.is_success() {
+            // 416 = 请求的区间越界，通常是 .part 已经等于/超过完整长度
+            // （上次其实传完了、或云端换了个更小的文件）。丢掉 .part 从头来，
+            // 比把一个长度对不上的文件 rename 成成品安全。
             let text = resp.text().await.unwrap_or_default();
             return Err(Error::Other(format!(
                 "下载 HTTP {status}: {}",
                 excerpt(&text)
             )));
         }
+        // 服务端认不认 Range 要看**它怎么答**，不能看我们怎么问：
+        // 只有 206 + Content-Range 才是真续传，返 200 表示它无视了 Range、
+        // 正在从头发整个文件。此时必须从 0 重写，否则新数据接在旧数据后面
+        // = 一个长度翻倍的坏文件，而 UI 还会显示"完成"。
+        let ranged = resume_from > 0
+            && status == StatusCode::PARTIAL_CONTENT
+            && resp.headers().contains_key(CONTENT_RANGE);
+        if resume_from > 0 && !ranged {
+            tracing::info!("服务端未接受 Range（HTTP {status}），本次从头下载");
+        }
+
         // 目标目录可能尚不存在（预览缓存目录、用户手输的下载路径），
         // 不建目录 File::create 会直接失败。
         if let Some(parent) = out.parent() {
@@ -218,16 +294,30 @@ impl QbIlanZouClient {
                 tokio::fs::create_dir_all(parent).await?;
             }
         }
-        let tmp = std::path::PathBuf::from(format!(
-            "{}.{}.part",
-            out.display(),
-            PART_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = tokio::fs::File::create(&tmp).await?;
+        let tmp = match part {
+            Some(p) => p.to_path_buf(),
+            None => std::path::PathBuf::from(format!(
+                "{}.{}.part",
+                out.display(),
+                PART_SEQ.fetch_add(1, Ordering::Relaxed)
+            )),
+        };
+        // 续传时以 append 打开；其余情况一律截断重建（含"问了 Range 但服务端没给"）
+        let mut file = if ranged {
+            tokio::fs::OpenOptions::new().append(true).open(&tmp).await?
+        } else {
+            tokio::fs::File::create(&tmp).await?
+        };
+        if let Some(cb) = on_part {
+            cb(&tmp);
+        }
         let mut stream = resp.bytes_stream();
-        let mut total: u64 = 0;
+        let mut total: u64 = if ranged { resume_from } else { 0 };
         let mut err: Option<Error> = None;
         let mut cancelled = false;
+        if let Some(cb) = progress {
+            cb(total);
+        }
         while let Some(chunk) = stream.next().await {
             if let Some(flag) = cancel {
                 if flag.load(Ordering::Relaxed) {
@@ -260,7 +350,12 @@ impl QbIlanZouClient {
         }
         let _ = file.flush().await;
         if cancelled || err.is_some() {
-            let _ = tokio::fs::remove_file(&tmp).await;
+            // 暂停要把已传的字节留在 .part 里，下次接着传；真正的取消/出错
+            // 仍然删干净，不给用户留半截文件。keep_part 是传输途中才置上的。
+            let keep = cancelled && keep_part.is_some_and(|f| f.load(Ordering::Relaxed));
+            if !keep {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
             if cancelled {
                 return Err(Error::Cancelled);
             }
@@ -373,5 +468,247 @@ mod tests {
         c.login("user", "pass").await.unwrap();
         let url = c.resolve_download_link(123).await.unwrap();
         assert_eq!(url, "https://cdn.example.com/dl/f.zip?sign=abc");
+    }
+
+    /// 直链指向 mock 服务器自己的 /cdn/f.bin，方便测下载体本身。
+    async fn mount_redirect_to(server: &MockServer) {
+        let target = format!("{}/cdn/f.bin", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/unproved/file/redirect"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", target.as_str()))
+            .mount(server)
+            .await;
+    }
+
+    async fn logged_in(server: &MockServer) -> QbIlanZouClient {
+        mount_login_flow(server).await;
+        mount_redirect_to(server).await;
+        let conf = Conf {
+            base: server.uri(),
+            ..Conf::default()
+        };
+        let c = QbIlanZouClient::new(conf).unwrap();
+        c.login("user", "pass").await.unwrap();
+        c
+    }
+
+    /// 续传正常路径：带着 4 字节的 .part 去下载，服务端答 206 + Content-Range，
+    /// 剩余部分**追加**在后面，最终文件是完整的 8 字节。
+    #[tokio::test]
+    async fn resume_appends_when_server_honors_range() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cdn/f.bin"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 4-7/8")
+                    .set_body_bytes(b"EFGH".to_vec()),
+            )
+            .mount(&server)
+            .await;
+        let c = logged_in(&server).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let part = dir.path().join("f.bin.0.part");
+        tokio::fs::write(&part, b"ABCD").await.unwrap();
+
+        let n = c
+            .download_with(
+                1,
+                &out,
+                DownloadOpts {
+                    part: Some(&part),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(n, 8, "返回值是完整字节数，含续传起点");
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), b"ABCDEFGH");
+        assert!(!part.exists(), "成功后 .part 已改名");
+    }
+
+    /// 服务端**无视 Range 返 200**（整个文件从头发）时必须截断重写。
+    /// 照续传路径追加的话会拼出一个长度翻倍的坏文件，而 UI 还显示"完成"。
+    #[tokio::test]
+    async fn resume_falls_back_to_full_when_server_ignores_range() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cdn/f.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ABCDEFGH".to_vec()))
+            .mount(&server)
+            .await;
+        let c = logged_in(&server).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let part = dir.path().join("f.bin.0.part");
+        tokio::fs::write(&part, b"ABCD").await.unwrap();
+
+        let n = c
+            .download_with(
+                1,
+                &out,
+                DownloadOpts {
+                    part: Some(&part),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(n, 8);
+        assert_eq!(
+            tokio::fs::read(&out).await.unwrap(),
+            b"ABCDEFGH",
+            "必须是完整内容，不是 ABCD+ABCDEFGH"
+        );
+    }
+
+    /// 206 但**缺 Content-Range** 同样按"没接受 Range"处理：拿不到区间信息就
+    /// 无法确认它从哪一字节开始发，追加是在赌。
+    #[tokio::test]
+    async fn resume_requires_content_range_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cdn/f.bin"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"ABCDEFGH".to_vec()))
+            .mount(&server)
+            .await;
+        let c = logged_in(&server).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let part = dir.path().join("f.bin.0.part");
+        tokio::fs::write(&part, b"ABCD").await.unwrap();
+
+        c.download_with(
+            1,
+            &out,
+            DownloadOpts {
+                part: Some(&part),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), b"ABCDEFGH");
+    }
+
+    /// 断点偏移取 .part 的**实际长度**，不信任调用方记的进度：
+    /// 进度回调是节流的，比落盘少，照那个数续传会丢中间一段。
+    /// 这里 .part 有 4 字节，就必须请求 bytes=4-。
+    #[tokio::test]
+    async fn resume_offset_comes_from_part_file_length() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cdn/f.bin"))
+            .and(wiremock::matchers::header("Range", "bytes=4-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 4-7/8")
+                    .set_body_bytes(b"EFGH".to_vec()),
+            )
+            .mount(&server)
+            .await;
+        let c = logged_in(&server).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let part = dir.path().join("f.bin.0.part");
+        tokio::fs::write(&part, b"ABCD").await.unwrap();
+
+        // Range 头不是 bytes=4- 的话 mock 不匹配，请求会 404 → 这里就会失败
+        c.download_with(
+            1,
+            &out,
+            DownloadOpts {
+                part: Some(&part),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), b"ABCDEFGH");
+    }
+
+    /// 暂停（keep_part 已置位）保留 .part 供续传；普通取消删干净。
+    #[tokio::test]
+    async fn keep_part_flag_decides_whether_part_survives_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for (keep, should_exist) in [(true, true), (false, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/cdn/f.bin"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ABCDEFGH".to_vec()))
+                .mount(&server)
+                .await;
+            let c = logged_in(&server).await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("f.bin");
+            // 进度一来就取消：确保在流处理中途停下
+            let cancel = AtomicBool::new(false);
+            let keep_flag = AtomicBool::new(keep);
+            let seen = std::sync::Mutex::new(Vec::<std::path::PathBuf>::new());
+            let on_part = |p: &std::path::Path| seen.lock().unwrap().push(p.to_path_buf());
+            let progress = |_n: u64| cancel.store(true, Ordering::Relaxed);
+
+            let r = c
+                .download_with(
+                    1,
+                    &out,
+                    DownloadOpts {
+                        on_part: Some(&on_part),
+                        progress: Some(&progress),
+                        cancel: Some(&cancel),
+                        keep_part: Some(&keep_flag),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(matches!(r, Err(Error::Cancelled)), "应当以取消结束");
+
+            let part = seen.lock().unwrap().first().cloned().expect("on_part 必须回调");
+            assert_eq!(part.exists(), should_exist, "keep_part={keep} 时 .part 存留应为 {should_exist}");
+            assert!(!out.exists(), "中止的下载不能产出成品文件");
+        }
+    }
+
+    /// 截断下载（预览）永不续传：它的 .part 本来就不完整，
+    /// 拿来当续传基础会产出一个中间缺一段的文件。
+    #[tokio::test]
+    async fn head_download_never_resumes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cdn/f.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ABCDEFGH".to_vec()))
+            .mount(&server)
+            .await;
+        let c = logged_in(&server).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let part = dir.path().join("f.bin.0.part");
+        tokio::fs::write(&part, b"ABCD").await.unwrap();
+
+        let n = c
+            .download_with(
+                1,
+                &out,
+                DownloadOpts {
+                    part: Some(&part),
+                    max_bytes: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(n, 3, "从 0 开始截断，不是从 .part 的 4 字节接着数");
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), b"ABC");
     }
 }

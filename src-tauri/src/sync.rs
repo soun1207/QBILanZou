@@ -108,9 +108,9 @@ fn now_ms() -> i64 {
 /// 同步根在移动盘/网络盘上掉线时，`read_dir` 会失败；旧实现直接 `continue`，
 /// 于是整轮扫描得到空清单 → 账本里每一行都被判为"本地消失" →
 /// `delete_remote` 打开时把云端同步目录整个删空（唯一会造成用户数据丢失的路径）。
-struct LocalScan {
-    files: Vec<(String, String, u64, i64)>,
-    unreadable: Vec<String>,
+pub(crate) struct LocalScan {
+    pub(crate) files: Vec<(String, String, u64, i64)>,
+    pub(crate) unreadable: Vec<String>,
 }
 
 /// Windows 的隐藏/系统属性。`name.starts_with('.')` 只挡得住 Unix 习惯的隐藏文件，
@@ -131,7 +131,7 @@ fn is_hidden(_meta: &std::fs::Metadata) -> bool {
 
 /// 递归列出本地文件：(完整路径, 相对路径, size, mtime_ms)。跳过隐藏项与符号链接。
 /// 根目录读不到 → 直接 Err（本轮扫描作废）；子目录/条目读不到 → 记进 `unreadable`。
-fn walk_local(root: &Path) -> Result<LocalScan, String> {
+pub(crate) fn walk_local(root: &Path) -> Result<LocalScan, String> {
     if let Err(e) = std::fs::read_dir(root) {
         return Err(format!("同步目录不可读（{}）：{e}", root.display()));
     }
@@ -806,7 +806,7 @@ impl SyncEngine {
         self.status_of(folder).await
     }
 
-    async fn ensure_cloud_dir(
+    pub(crate) async fn ensure_cloud_dir(
         &self,
         root_id: i64,
         rel: &str,

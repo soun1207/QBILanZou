@@ -19,9 +19,9 @@ export default function CloudFolderTree({ onSelect, selectedId, rootTitle = "全
   const [treeData, setTreeData] = useState<DataNode[]>([
     { key: 0, title: rootTitle, icon: <FolderOutlined />, children: [] },
   ]);
-  const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
+  const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([0]);
   const loadedRef = useRef<Set<number>>(new Set([0]));
-  const expandedRef = useRef<number[]>([]);
+  const expandedRef = useRef<number[]>([0]);
 
   const loadChildren = useCallback(async (key: number): Promise<DataNode[]> => {
     const list = await api.listDir(key);
@@ -100,7 +100,7 @@ export default function CloudFolderTree({ onSelect, selectedId, rootTitle = "全
   );
 
   return (
-    <div style={height ? { overflow: "auto", height } : undefined}>
+    <div className={height ? "directory-scroll" : undefined} style={height ? { overflow: "auto", height } : undefined}>
       <Tree
         showIcon
         blockNode

@@ -9,6 +9,7 @@ import {
   Layout,
   message,
   Modal,
+  Progress,
   Space,
   Spin,
   Table,
@@ -16,9 +17,11 @@ import {
   Typography,
 } from "antd";
 import {
+  CloseOutlined,
+  CloudOutlined,
   DeleteOutlined,
   DownloadOutlined,
-  EditOutlined,  EyeOutlined,
+  EditOutlined,
   FileOutlined,
   FolderAddOutlined,
   FolderOpenOutlined,
@@ -33,17 +36,18 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, AccountRow, FileNode, nodeKey, PreviewData } from "../api";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { api, AccountRow, FileNode, nodeKey } from "../api";
 import { useStore } from "../store";
 import { fmtSize } from "../format";
+import { randomCode, TERM_OPTIONS } from "../share";
 import CloudFolderTree from "./CloudFolderTree";
 import { useResizableColumns } from "./useResizableColumns";
 
 const { Header, Content } = Layout;
 
-function joinPath(dir: string, name: string): string {
-  const d = dir.replace(/[\\/]+$/, "");
-  return `${d}\\${name}`;
+function joinPath(dir: string, ...parts: string[]): string {
+  return parts.reduce((current, part) => `${current.replace(/[\\/]+$/, "")}\\${part}`, dir);
 }
 
 /**
@@ -66,13 +70,13 @@ export default function FilesPage() {
   const loading = useStore((s) => s.loading);
   const folderId = useStore((s) => s.folderId);
   const refresh = useStore((s) => s.refresh);
+  const refreshAll = useStore((s) => s.refreshAll);
   const openFolder = useStore((s) => s.openFolder);
   const jumpTo = useStore((s) => s.jumpTo);
   const logout = useStore((s) => s.logout);
   const refreshAccount = useStore((s) => s.refreshAccount);
   const setReloginMode = useStore((s) => s.setReloginMode);
   const openRelogin = useStore((s) => s.openRelogin);
-  const toggleTransferPanel = useStore((s) => s.toggleTransferPanel);
   const refreshSyncStatuses = useStore((s) => s.refreshSyncStatuses);
   const bumpTree = useStore((s) => s.bumpTree);
   const openFolderFromTree = useStore((s) => s.openFolderFromTree);
@@ -84,6 +88,8 @@ export default function FilesPage() {
   const [renaming, setRenaming] = useState<FileNode | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [uploading, setUploading] = useState(false);
+  /** 拖拽悬停中（显示"松开上传到 XXX"遮罩） */
+  const [dragOver, setDragOver] = useState(false);
   const [movePicked, setMovePicked] = useState<number | null>(null);
   /** 目标文件夹的祖先链（不含根）：用来拦"把文件夹移进它自己的子孙里" */
   const [movePickedChain, setMovePickedChain] = useState<{ id: number; name: string }[]>([]);
@@ -205,14 +211,6 @@ export default function FilesPage() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [shareTarget, setShareTarget] = useState<FileNode | null>(null);
   const [moveTargets, setMoveTargets] = useState<FileNode[] | null>(null);
-  const [preview, setPreview] = useState<{
-    open: boolean;
-    loading: boolean;
-    node: FileNode | null;
-    data: PreviewData | null;
-  }>({ open: false, loading: false, node: null, data: null });
-  /** 预览请求序号：关掉弹窗或改看别的文件后，在途结果不能再把窗口顶回来 */
-  const previewSeqRef = useRef(0);
 
   // ---------- 操作 ----------
 
@@ -224,7 +222,8 @@ export default function FilesPage() {
     setUploading(true);
     try {
       await api.transferAddUploads(paths, folderId);
-      toggleTransferPanel(true);
+      // 不自动弹传输面板：右下角悬浮按钮的角标会显示在传数量，
+      // 面板开关由用户决定（状态记忆在 settings）
     } catch (e) {
       void message.error(`加入队列失败：${String(e)}`);
     } finally {
@@ -232,25 +231,120 @@ export default function FilesPage() {
     }
   };
 
-  const doDownload = async (files: FileNode[]) => {
-    const real = files.filter((f) => !f.isFolder);
-    if (!real.length) {
-      void message.info("请选择要下载的文件");
-      return;
-    }
+  // 从资源管理器拖文件/文件夹进面板 → 上传到当前目录。
+  // 用 Tauri 的原生 drag-drop 事件而不是 HTML5 的 ondrop：webview 里
+  // HTML5 的 DataTransfer 拿不到本机绝对路径（file.path 在 WebView2 上是空的），
+  // 只有原生事件带 paths。
+  //
+  // 目标目录必须在 drop 那一刻从 store 现取（useStore.getState()）：
+  // 这个 effect 只在挂载时注册一次监听，闭包捕获的 folderId 会永远停在
+  // "全部文件"（0），用户切到子目录后拖进来的文件会静默传到根目录
+  // （比报错更糟，因为看不出来）。
+  /** 拖拽入队在途：期间再来的 drop 一律忽略，避免重复入队同一批 */
+  const droppingRef = useRef(false);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let alive = true;
+    getCurrentWebview()
+      .onDragDropEvent((e) => {
+        if (e.payload.type === "enter" || e.payload.type === "over") {
+          setDragOver(true);
+          return;
+        }
+        if (e.payload.type === "leave") {
+          setDragOver(false);
+          return;
+        }
+        // drop
+        setDragOver(false);
+        const paths = e.payload.paths ?? [];
+        if (!paths.length || droppingRef.current) return;
+        const st = useStore.getState();
+        const target = st.folderId;
+        const targetName = st.crumbs[st.crumbs.length - 1]?.name ?? "全部文件";
+        droppingRef.current = true;
+        setUploading(true);
+        api
+          .transferAddDrop(paths, target)
+          .then((r) => {
+            if (r.files > 0) {
+              const folderPart = r.folders > 0 ? `（含 ${r.folders} 个文件夹）` : "";
+              void message.success(`已加入 ${r.files} 个文件到「${targetName}」${folderPart}`);
+            } else {
+              void message.info("没有可上传的文件（空文件夹或隐藏文件已跳过）");
+            }
+            if (r.skipped > 0) void message.warning(`已跳过 ${r.skipped} 项（不可读或建目录失败）`);
+            // 建过云端子目录 → 目录树与当前列表都可能变了
+            if (r.folders > 0) {
+              useStore.getState().bumpTree();
+              // 只有还停在拖入时那个目录才刷新，用户已经走开就别顶掉他的新列表
+              if (useStore.getState().folderId === target) {
+                void useStore.getState().refresh().catch(() => {});
+              }
+            }
+          })
+          .catch((err) => void message.error(`加入队列失败：${String(err)}`))
+          .finally(() => {
+            droppingRef.current = false;
+            setUploading(false);
+          });
+      })
+      .then((un) => {
+        // 组件已卸载才拿到监听句柄 → 立刻退订，否则监听泄漏
+        if (alive) unlisten = un;
+        else un();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+    // 空依赖是刻意的：监听只注册一次，回调里的目标目录一律 useStore.getState() 现取
+  }, []);
+
+  const doDownload = async (targets: FileNode[]) => {
+    if (!targets.length) return;
     const dir = await openDialog({
       directory: true,
       title: "选择保存位置",
       defaultPath: (await api.settingGet("download_dir").catch(() => null)) ?? undefined,
     });
     if (!dir || Array.isArray(dir)) return;
-    try {
-      for (const f of real) {
-        await api.transferAddDownload(f.id, f.name, joinPath(dir, sanitizeFileName(f.name)), f.size);
+
+    type DownloadEntry = { node: FileNode; relativePath: string[] };
+    const entries: DownloadEntry[] = [];
+    const walk = async (node: FileNode, relativePath: string[]) => {
+      if (!node.isFolder) {
+        entries.push({ node, relativePath });
+        return;
       }
-      toggleTransferPanel(true);
+      const children = await api.listDir(node.id);
+      for (const child of children) {
+        await walk(child, child.isFolder ? [...relativePath, child.name] : relativePath);
+      }
+    };
+
+    try {
+      for (const target of targets) {
+        await walk(target, target.isFolder ? [target.name] : []);
+      }
+      if (!entries.length) {
+        void message.info("所选文件夹为空，没有可下载的文件");
+        return;
+      }
+      for (const entry of entries) {
+        const pathParts = entry.relativePath.map(sanitizeFileName);
+        await api.transferAddDownload(
+          entry.node.id,
+          entry.node.name,
+          joinPath(dir, ...pathParts, sanitizeFileName(entry.node.name)),
+          entry.node.size,
+        );
+      }
+      void message.success(`已加入 ${entries.length} 个下载任务`);
     } catch (e) {
-      void message.error(`加入队列失败：${String(e)}`);
+      void message.error(`加入下载队列失败：${String(e)}`);
     }
   };
 
@@ -344,38 +438,10 @@ export default function FilesPage() {
     }
   };
 
-  const closePreview = () => {
-    previewSeqRef.current++;
-    setPreview({ open: false, loading: false, node: null, data: null });
-  };
-
-  const openPreview = (node: FileNode) => {
-    // 大文件预览要先下载，期间用户完全可能已经关掉弹窗或点了别的文件；
-    // 不带序号校验的话结果回来会把弹窗重新弹出来（还可能是上一个文件的内容）。
-    const seq = ++previewSeqRef.current;
-    setPreview({ open: true, loading: true, node, data: null });
-    api
-      .previewFile(node.id, node.name, node.size)
-      .then((data) => {
-        if (seq !== previewSeqRef.current) return;
-        setPreview({ open: true, loading: false, node, data });
-      })
-      .catch((e) => {
-        if (seq !== previewSeqRef.current) return;
-        setPreview({ open: false, loading: false, node: null, data: null });
-        void message.error(String(e));
-      });
-  };
-
   const rowMenu = (record: FileNode) => ({
     items: [
-      ...(record.isFolder
-        ? []
-        : [
-            { key: "download", icon: <DownloadOutlined />, label: "下载" },
-            { key: "preview", icon: <EyeOutlined />, label: "预览" },
-            { key: "share", icon: <ShareAltOutlined />, label: "分享" },
-          ]),
+      { key: "download", icon: <DownloadOutlined />, label: "下载" },
+      { key: "share", icon: <ShareAltOutlined />, label: "分享" },
       { key: "move", icon: <FolderOpenOutlined />, label: "移动到…" },
       { key: "rename", icon: <EditOutlined />, label: "重命名" },
       { type: "divider" as const },
@@ -383,7 +449,6 @@ export default function FilesPage() {
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === "download") void doDownload([record]);
-      else if (key === "preview") openPreview(record);
       else if (key === "share") setShareTarget(record);
       else if (key === "move") setMoveTargets([record]);
       else if (key === "rename") {
@@ -407,9 +472,13 @@ export default function FilesPage() {
 
   const columns = [
     {
-      title: "名称",
+      title: "文件名",
       dataIndex: "name",
       ellipsis: true,
+      sorter: (a: FileNode, b: FileNode) => {
+        if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+        return a.name.localeCompare(b.name, "zh-CN", { sensitivity: "base", numeric: true });
+      },
       render: (_: unknown, r: FileNode) => (
         <Space>
           {r.isFolder ? (
@@ -425,12 +494,31 @@ export default function FilesPage() {
         </Space>
       ),
     },
-    { title: "大小", dataIndex: "size", width: 110, render: (v: number, r: FileNode) => (r.isFolder ? "-" : fmtSize(v)) },
-    { title: "修改时间", dataIndex: "updatedAt", width: 180, render: (v: string | null) => v ?? "-" },
+    {
+      title: "大小",
+      dataIndex: "size",
+      width: 85,
+      align: "center",
+      sorter: (a: FileNode, b: FileNode) => a.size - b.size || a.name.localeCompare(b.name, "zh-CN", { numeric: true }),
+      render: (v: number, r: FileNode) => (r.isFolder ? "-" : fmtSize(v)),
+    },
+    {
+      title: "修改时间",
+      dataIndex: "updatedAt",
+      width: 150,
+      align: "center",
+      sorter: (a: FileNode, b: FileNode) => {
+        const at = a.updatedAt ? Date.parse(a.updatedAt) : Number.POSITIVE_INFINITY;
+        const bt = b.updatedAt ? Date.parse(b.updatedAt) : Number.POSITIVE_INFINITY;
+        return at - bt || a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+      },
+      render: (v: string | null) => v ?? "-",
+    },
     {
       title: "操作",
       key: "actions",
-      width: 90,
+      width: 80,
+      align: "center",
       render: (_: unknown, r: FileNode) => (
         <Dropdown menu={rowMenu(r)} trigger={["click"]}>
           <Button type="text" size="small" icon={<SwapOutlined rotate={90} />} />
@@ -442,11 +530,11 @@ export default function FilesPage() {
   // 列宽状态注入（拖拽手柄）
   const { resColumns, components: resizableComponents } = useResizableColumns(
     columns as Array<{ key?: string; dataIndex?: string; [k: string]: unknown }>,
-    { name: 260, size: 110, updatedAt: 180 },
+    { name: 220, size: 85, updatedAt: 150 },
   );
 
   return (
-    <Layout style={{ height: "100%", background: "#fff" }}>
+    <Layout style={{ height: "100%", minHeight: 0, background: "#fff", overflow: "hidden" }}>
       <Header
         style={{
           background: "#fff",
@@ -463,7 +551,24 @@ export default function FilesPage() {
             title: i === crumbs.length - 1 ? c.name : <a onClick={() => jumpTo(i).catch(() => {})}>{c.name}</a>,
           }))}
         />
-        <Space size={4}>
+        <Space size={10}>
+          {account && account.totalBytes > 0 && (
+            // 容量在这里显示，刷新入口统一在下面按钮行（不再单设右上角刷新按钮）
+            <Tooltip title={`已用 ${fmtSize(account.usedBytes)} / 共 ${fmtSize(account.totalBytes)}`}>
+              <Space size={6}>
+                <CloudOutlined style={{ color: "#8c8c8c" }} />
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {fmtSize(account.usedBytes)} / {fmtSize(account.totalBytes)}
+                </Typography.Text>
+                <Progress
+                  percent={Math.min(100, Math.round((account.usedBytes / account.totalBytes) * 100))}
+                  showInfo={false}
+                  size={{ width: 70, height: 6 }}
+                  strokeColor={account.usedBytes / account.totalBytes > 0.9 ? "#cf1322" : "#2f8af8"}
+                />
+              </Space>
+            </Tooltip>
+          )}
           <Dropdown
             menu={{
               items: accountMenuItems,
@@ -475,52 +580,90 @@ export default function FilesPage() {
               {account ? `${account.account}（${account.loginUser}）` : "账号"}
             </Button>
           </Dropdown>
-          <Tooltip title="刷新容量">
-            <Button type="text" size="small" icon={<ReloadOutlined />} onClick={() => refreshAccount().catch(() => {})} />
-          </Tooltip>
         </Space>
       </Header>
 
-      <Content style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, overflow: "hidden" }}>
-        <Space wrap>
-          <Button icon={<UploadOutlined />} loading={uploading} onClick={doUpload}>
-            上传文件
-          </Button>
-          <Button icon={<FolderAddOutlined />} onClick={() => setMkdirOpen(true)}>
-            新建文件夹
-          </Button>
-          <Button icon={<ReloadOutlined />} onClick={() => refresh().catch(() => {})} />
-          <Input
-            allowClear
-            prefix={<SearchOutlined />}
-            placeholder="搜索当前目录"
-            style={{ width: 200 }}
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-          />
-          <Button icon={<SearchOutlined />} onClick={() => setSearchOpen(true)}>
-            全局搜索
-          </Button>
-          {selectedNodes.length > 0 && (
-            <>
-              <Button
-                icon={<DownloadOutlined />}
-                onClick={() => doDownload(selectedNodes)}
-                disabled={selectedNodes.every((n) => n.isFolder)}
-              >
-                下载 {selectedNodes.filter((n) => !n.isFolder).length}
-              </Button>
-              <Button icon={<FolderOpenOutlined />} onClick={() => setMoveTargets(selectedNodes)}>
-                移动 {selectedNodes.length}
-              </Button>
-              <Button danger icon={<DeleteOutlined />} onClick={() => doDelete(selectedNodes)}>
-                删除 {selectedNodes.length}
-              </Button>
-            </>
-          )}
-        </Space>
+      <Content style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, overflow: "hidden", position: "relative", minHeight: 0 }}>
+        {dragOver && (
+          <div
+            // 纯提示层：原生 drag-drop 事件不经过 DOM，这里不需要（也不能）
+            // 接管 onDrop；pointerEvents:none 保证它不挡住底下的表格交互。
+            style={{
+              position: "absolute",
+              inset: 8,
+              zIndex: 10,
+              border: "2px dashed #2f8af8",
+              borderRadius: 8,
+              background: "rgba(47,138,248,.06)",
+              display: "grid",
+              placeItems: "center",
+              pointerEvents: "none",
+            }}
+          >
+            <Space direction="vertical" align="center" size={4}>
+              <UploadOutlined style={{ fontSize: 30, color: "#2f8af8" }} />
+              <Typography.Text strong style={{ color: "#2f8af8" }}>
+                松开上传到「{crumbs[crumbs.length - 1]?.name ?? "全部文件"}」
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                文件夹会按原结构上传
+              </Typography.Text>
+            </Space>
+          </div>
+        )}
+        {/*
+          选中态换一整条"选择工具栏"，而不是在常规按钮后面追加三个按钮：
+          追加的话总宽度超过窗口最小宽度（960 - 侧栏 220）必然换行，
+          而上传/新建/搜索在选中状态下本来也用不上。让位后总宽度反而更小，
+          窗口最小宽度不用为了按钮数量往上抬。
+        */}
+        {selectedNodes.length > 0 ? (
+          <Space wrap>
+            <Typography.Text strong>已选 {selectedNodes.length} 项</Typography.Text>
+            <Button
+              icon={<DownloadOutlined />}
+              onClick={() => doDownload(selectedNodes)}
+            >
+              下载
+            </Button>
+            <Button icon={<FolderOpenOutlined />} onClick={() => setMoveTargets(selectedNodes)}>
+              移动
+            </Button>
+            <Button danger icon={<DeleteOutlined />} onClick={() => doDelete(selectedNodes)}>
+              删除
+            </Button>
+            <Button icon={<CloseOutlined />} onClick={() => setSelected([])}>
+              取消选择
+            </Button>
+          </Space>
+        ) : (
+          <Space wrap>
+            <Button icon={<UploadOutlined />} loading={uploading} onClick={doUpload}>
+              上传文件
+            </Button>
+            <Button icon={<FolderAddOutlined />} onClick={() => setMkdirOpen(true)}>
+              新建文件夹
+            </Button>
+            {/* 唯一的刷新入口：容量 + 列表 + 目录树 + 同步状态。点击不转圈，
+                刷新结果由列表与容量自身的变化体现，不弹提示。 */}
+            <Button icon={<ReloadOutlined />} onClick={() => void refreshAll()}>
+              刷新
+            </Button>
+            <Input
+              allowClear
+              prefix={<SearchOutlined />}
+              placeholder="搜索当前目录"
+              style={{ width: 200 }}
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+            />
+            <Button icon={<SearchOutlined />} onClick={() => setSearchOpen(true)}>
+              全局搜索
+            </Button>
+          </Space>
+        )}
 
-        <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+        <div className="table-scroll" style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
           <Spin spinning={loading}>
             <Table
               rowKey={nodeKey}
@@ -529,10 +672,11 @@ export default function FilesPage() {
               components={resizableComponents}
               dataSource={filtered}
               locale={{ emptyText: <Empty description="空目录" /> }}
+              showSorterTooltip={false}
               rowSelection={{ selectedRowKeys: selected, onChange: (keys) => setSelected(keys) }}
               pagination={{ pageSize: 50, showSizeChanger: false, hideOnSinglePage: true }}
               onRow={(r) => ({
-                onDoubleClick: () => (r.isFolder ? openFolder(r.id, r.name).catch(() => {}) : openPreview(r)),
+                onDoubleClick: () => (r.isFolder ? openFolder(r.id, r.name).catch(() => {}) : void doDownload([r])),
               })}
             />
           </Spin>
@@ -588,38 +732,6 @@ export default function FilesPage() {
         </Typography.Text>
       </Modal>
 
-      {/* 预览 */}
-      <Modal
-        title={preview.node?.name ?? "预览"}
-        open={preview.open}
-        onCancel={closePreview}
-        footer={null}
-        width={preview.data?.kind === "image" ? 860 : 640}
-        destroyOnHidden
-      >
-        {preview.loading ? (
-          <div style={{ display: "grid", placeItems: "center", gap: 12, padding: 60 }}>
-            {/* Spin 的 tip 只在"包裹子元素"时渲染，独立使用会被 antd 警告 → 文案自己写 */}
-            <Spin size="large" />
-            <Typography.Text type="secondary">加载预览…</Typography.Text>
-          </div>
-        ) : preview.data?.kind === "image" && preview.data.dataUrl ? (
-          <img src={preview.data.dataUrl} style={{ maxWidth: "100%", maxHeight: "65vh", display: "block", margin: "0 auto" }} />
-        ) : preview.data?.kind === "image" && preview.data.truncated ? (
-          <Empty description="图片过大（超过 20MB），请下载后查看" />
-        ) : preview.data?.kind === "text" ? (
-          preview.data.content ? (
-            <pre style={{ maxHeight: "60vh", overflow: "auto", fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
-              {preview.data.content}
-              {preview.data.truncated ? "\n…（内容过长已截断）" : ""}
-            </pre>
-          ) : (
-            <Empty description="文件过大（超过 4MB），请下载后查看" />
-          )
-        ) : (
-          <Empty description="该类型不支持预览，请下载后查看" />
-        )}
-      </Modal>
     </Layout>
   );
 }
@@ -698,26 +810,6 @@ function SearchModal({ open, onClose, onJump }: { open: boolean; onClose: () => 
 
 // ---------- 分享弹窗 ----------
 
-const TERM_OPTIONS = [
-  { value: 1, label: "1 天" },
-  { value: 7, label: "7 天" },
-  { value: 30, label: "30 天" },
-  { value: 0, label: "永久" },
-];
-
-/**
- * 4 位随机提取码。不用 `Math.random().toString(36).slice(2, 6)`：
- * 那个串长度不固定（尾部 0 会被省掉，极端情况下只有 1 位），
- * 生成出 1~3 位的码，分享链接会因提取码位数不对而打不开。
- * 字母表 32 个字符（去掉易混的 l/o/0/1），256 % 32 === 0，取模无偏。
- */
-function randomCode(): string {
-  const ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
-  const buf = new Uint8Array(4);
-  crypto.getRandomValues(buf);
-  return Array.from(buf, (b) => ALPHABET[b % ALPHABET.length]).join("");
-}
-
 function ShareModal({ target, onClose }: { target: FileNode | null; onClose: () => void }) {
   const [term, setTerm] = useState(7);
   const [useCode, setUseCode] = useState(false);
@@ -734,7 +826,9 @@ function ShareModal({ target, onClose }: { target: FileNode | null; onClose: () 
     }
     setLoading(true);
     try {
-      const u = await api.shareCreate(target.id, c, term);
+      const u = target.isFolder
+        ? await api.shareCreateFolder(target.id, c, term)
+        : await api.shareCreate(target.id, c, term);
       setUrl(u);
     } catch (e) {
       void message.error(`创建分享失败：${String(e)}`);
